@@ -524,6 +524,7 @@ export class Chat {
     // line about it comes under her answer (Claude Code, answering her chat, does things its own way)
     const asked = this.agent ? null : this.asked(text);
     if (asked?.kind === 'look') return this.sendLook(text, id);
+    if (asked?.kind === 'care') return this.sendCare(asked, id, { fromVoice });
     const early = asked && asked.kind !== 'close' ? this.doNow(asked) : null;
     if (early && ['open', 'pc', 'media', 'files', 'shot', 'youtube', 'music', 'play', 'web', 'tasks_md'].includes(asked?.kind)) {
       const done = await early;
@@ -596,6 +597,39 @@ export class Chat {
     if (!this.agent) this.after(res.text, answer, asked, early, text);
     this.listApps(); // fresh for the next message
     if (fromVoice) this.keepListeningAfterVoice();
+  }
+
+  // Cuidado del PC (care.js): se ejecuta sin requerir IA, mostrando botones interactivos.
+  async sendCare(asked, id, { fromVoice = false } = {}) {
+    const slow = setTimeout(() => {
+      if (this.turn === id) this.panel.stream(this.care.t.working);
+    }, 1500);
+    const done = await this.care.now(asked).catch(() => null);
+    clearTimeout(slow);
+    if (this.turn !== id) return;
+    this.turn = 0;
+    const line = done?.line || this.care.t.failed;
+    this.remember({ role: 'assistant', content: line });
+    this.panel.stream(line, { done: true });
+    this.panel.setFace(done?.face || 'aside');
+    this.panel.setChatBusy(false);
+    if (done?.buttons?.length) this.offer(done, line);
+    if (fromVoice) this.keepListeningAfterVoice();
+  }
+
+  offer(done, answer) {
+    this.panel.setActions(done.buttons, async (id) => {
+      this.panel.setActions([]);
+      const next = await Promise.resolve(done.onButton(id)).catch(() => null);
+      if (next?.line) this.addLine(answer, next.line, next.face);
+      const said = next?.line ? `${answer}\n${next.line}` : answer;
+      if (next?.buttons?.length) this.offer(next, said);
+      else if (next?.again) {
+        const rest = done.buttons.filter((b) => b.id !== id);
+        if (rest.length) this.offer({ ...done, buttons: rest.map((b, i) => ({ ...b, primary: i === 0 })) }, said);
+      }
+      next?.later?.then((last) => last && this.care.tell(last.line, last.face));
+    });
   }
 
   // "Look at my screen" in her chat: she looks (asking you first, the first time) and answers here,
@@ -709,6 +743,8 @@ export class Chat {
 
   // Something to do to your PC itself (system.js), read off your message: { kind: 'pc', what, ... }
   askedPc(text, count) {
+    const care = this.care?.asked(text, count);
+    if (care) return care;
     const pc = (what, more = {}) => ({ kind: 'pc', what, ...more });
     const power = POWER_ASK.find(([, re]) => re.test(text))?.[0];
     if (power === 'cancel') return pc('power', { power });
@@ -1177,9 +1213,10 @@ export class Chat {
     const res = await this.host.closeApp(app.name, force);
     if (!this.open) return;
     let line;
+    const name = app.label || app.name;
     if (res.error) line = `${t.failed} ${res.error}`;
-    else if (!res.running) line = fmt(force ? t.forced : t.closed, { app: app.name });
-    else line = fmt(force ? t.unkillable : t.stillOpen, { app: app.name });
+    else if (!res.running) line = fmt(force ? t.forced : t.closed, { app: name });
+    else line = fmt(force ? t.unkillable : t.stillOpen, { app: name });
     this.panel.setFace(res.running || res.error ? 'aside' : 'laugh');
     this.panel.stream(line, { done: true });
     this.remember({ role: 'assistant', content: line });

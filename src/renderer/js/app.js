@@ -13,6 +13,7 @@ import { Custom } from './custom.js';
 import { Bond, Jealousy } from './bond.js';
 import { Reminders, clock } from './reminders.js';
 import { Breaks } from './breaks.js';
+import { Care } from './care.js';
 import { Look } from './look.js';
 import { Pc } from './pc.js';
 import { linesFor } from './lines.js';
@@ -32,7 +33,6 @@ function loadImage(src) {
 // close-ups of her for the cut-ins, frames of the show (tools/build-cutins.py)
 const CUTINS = ['grin', 'laugh', 'eyes', 'many', 'look'];
 const WATCH_MS = 2000; // how often she checks the pointer still reaches her
-const FOLLOW_AFTER = 2; // checks in a row with the pointer on another screen before she follows it there
 const AWAY_MS = 15 * 60 * 1000; // the pointer still this long: you were away from your PC
 const SNOOZE_MS = 10 * 60 * 1000;
 
@@ -213,7 +213,6 @@ async function boot() {
 
   let seen = null;
   let rearmedAt = -Infinity;
-  let follow = null; // (pointer) => she may follow it to another screen (below)
   let checkingCursor = false;
 
   setInterval(async () => {
@@ -224,7 +223,6 @@ async function boot() {
       if (!at) return;
       const before = seen;
       seen = at;
-      follow?.(at);
 
       if (!at.inside) {
         if (mouse) {
@@ -328,6 +326,7 @@ async function boot() {
   guide.onTalk = () => chat.start();
   chat.onSetup = (status) => setup.chat(status);
   chat.onBetterModel = () => setup.better();
+  chat.care = new Care({ chat, host, panel, brain, capri });
   setup.onReady = () => chat.start();
   // What she calls you, how she is, your lines, what she remembers (custom.js)
   const custom = new Custom({ guide, host, brain, capri, voice });
@@ -707,19 +706,6 @@ async function boot() {
       return host.cursor();
     });
   };
-  // The pointer on another of your screens for a few seconds: she follows you there, when she's
-  // free to (not in the middle of something, not asleep, not put away).
-  let followOn = config.follow !== false;
-  let awayChecks = 0;
-  follow = (at) => {
-    const elsewhere = followOn && screens && screens.list.length > 1 && at && !at.inside && at.display != null && at.display !== screens.current;
-    awayChecks = elsewhere ? awayChecks + 1 : 0;
-    if (awayChecks < FOLLOW_AFTER) return;
-    if (capri.busy || capri.dragging || capri.stowed || capri.dormant || capri.hidden || capri.act || capri.pointing) return;
-    if (!['stand', 'sit'].includes(capri.stance) || capri.mode === 'sleep' || capri.mode === 'alert' || chat.open || guide.running) return;
-    awayChecks = 0;
-    goToScreen(at.display);
-  };
   window.addEventListener('resize', () => {
     applySize({ width: innerWidth, height: innerHeight, gap: floorGap });
   });
@@ -732,7 +718,6 @@ async function boot() {
     voice.configure(cfg);
     jealousy.enabled = cfg.jealous !== false;
     jealousy.closePages = cfg.closePages !== false;
-    followOn = cfg.follow !== false;
     look.configure(cfg);
     pc.enabled = cfg.pcReact !== false;
     if ('breaks' in cfg) breaks.enabled = cfg.breaks !== false;

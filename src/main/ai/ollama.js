@@ -13,11 +13,16 @@ function base() {
 
 async function failure(res) {
   const body = await res.text().catch(() => '');
+  let message = body || `Ollama respondió con código ${res.status}`;
   try {
-    return new Error(JSON.parse(body).error);
+    message = JSON.parse(body).error || message;
   } catch {
-    return new Error(body || `Ollama respondió con código ${res.status}`);
+    // body en texto plano
   }
+  const code = res.status === 429 || res.status === 503 ? 'busy'
+    : res.status === 401 ? 'signin'
+      : [402, 403, 404].includes(res.status) ? 'gone' : null;
+  return Object.assign(new Error(message), { status: res.status, code });
 }
 
 function getKeepAlive() {
@@ -29,12 +34,63 @@ function getKeepAlive() {
   return '5m'; // Se descarga automáticamente de RAM tras 5 minutos sin uso para no saturar la CPU
 }
 
-// Lista los modelos instalados en Ollama ("llama3.2:1b", etc.)
+// Metadatos reportados por Ollama para cada modelo: { cloud, thinking }
+const known = new Map();
+
+// Lista los modelos instalados en Ollama ("llama3.2:1b", "beam:cloud", etc.)
 async function models() {
   const res = await fetch(`${base()}/api/tags`, { signal: AbortSignal.timeout(2500) });
   if (!res.ok) throw await failure(res);
   const { models: list = [] } = await res.json();
+  for (const m of list) {
+    known.set(m.name, {
+      cloud: Boolean(m.remote_host),
+      thinking: Boolean(m.capabilities?.includes('thinking')),
+    });
+  }
   return list.map((m) => m.name);
+}
+
+// Indica si el modelo corre en los servidores de Ollama Cloud en lugar de este PC
+const isCloud = (model) => known.get(model)?.cloud ?? /[:-]cloud$/i.test(model || '');
+
+// Cuenta de Ollama vinculada en este PC: { name, plan } o { signin } si no ha iniciado sesión
+async function account() {
+  const res = await fetch(`${base()}/api/me`, { method: 'POST', signal: AbortSignal.timeout(6000) }).catch(() => null);
+  if (!res) return null;
+  const body = await res.json().catch(() => ({}));
+  if (res.ok && body.name) return { name: body.name, plan: body.plan || '' };
+  const url = String(body.signin_url || '');
+  return url.startsWith('https://ollama.com/') ? { signin: url } : null;
+}
+
+// Modelos cloud gratuitos de Ollama ("slug:cloud"), cacheados por 6 horas
+let free = { at: 0, names: [] };
+async function freeModels() {
+  if (Date.now() - free.at < 6 * 3600e3) return free.names;
+  const res = await fetch('https://ollama.com/search?c=cloud', { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  const page = res?.ok ? await res.text().catch(() => '') : '';
+  if (!page) return free.names;
+  const names = [];
+  for (const [card] of page.matchAll(/<li\b[\s\S]*?<\/li>/g)) {
+    const slug = /href="\/library\/([\w.-]+)/.exec(card)?.[1];
+    if (slug && />\s*free\s*</i.test(card)) names.push(`${slug}:cloud`);
+  }
+  free = { at: Date.now(), names: [...new Set(names)] };
+  return free.names;
+}
+
+// Verifica si un modelo soporta visión (imágenes)
+async function canSee(model) {
+  const res = await fetch(`${base()}/api/show`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model }),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => null);
+  if (!res?.ok) return true;
+  const info = await res.json().catch(() => ({}));
+  return !Array.isArray(info.capabilities) || info.capabilities.includes('vision');
 }
 
 function localOptions() {
@@ -47,9 +103,10 @@ function localOptions() {
   };
 }
 
-// Carga previa del modelo en RAM/VRAM de forma eficiente
+// Carga previa del modelo en RAM/VRAM de forma eficiente (no aplica a modelos cloud)
 function warm(model) {
   const m = model || process.env.OLLAMA_MODEL || 'llama3.2:1b';
+  if (isCloud(m)) return Promise.resolve();
   return fetch(`${base()}/api/generate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -79,9 +136,14 @@ async function chat({ model, messages, tools = [], onToolCall }, onDelta, signal
   let fullText = '';
   let useTools = tools.length > 0;
 
+  const cloud = isCloud(chosenModel);
+  const thinks = cloud && Boolean(known.get(chosenModel)?.thinking);
+
   for (let turn = 0; turn <= MAX_TOOL_TURNS; turn++) {
-    const opts = localOptions();
-    if (useTools && opts.num_ctx < 768) {
+    const opts = cloud
+      ? { temperature: 0.85, num_predict: thinks ? 1200 : 240 }
+      : localOptions();
+    if (!cloud && useTools && opts.num_ctx < 768) {
       opts.num_ctx = 768;
     }
 
@@ -89,7 +151,8 @@ async function chat({ model, messages, tools = [], onToolCall }, onDelta, signal
       model: chosenModel,
       messages: conversation,
       stream: true,
-      keep_alive: getKeepAlive(),
+      keep_alive: cloud ? '15m' : getKeepAlive(),
+      ...(thinks && { think: 'low' }),
       options: opts,
     };
     const ollamaTools = useTools ? toOllamaTools(tools) : undefined;
@@ -187,6 +250,10 @@ async function chat({ model, messages, tools = [], onToolCall }, onDelta, signal
 module.exports = {
   base,
   models,
+  isCloud,
+  account,
+  freeModels,
+  canSee,
   warm,
   chat,
 };

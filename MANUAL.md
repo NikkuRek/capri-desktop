@@ -11,14 +11,19 @@
 3. [Interacción Física con el Avatar](#3-interacción-física-con-el-avatar)
 4. [ChatBot Inteligente y Comandos](#4-chatbot-inteligente-y-comandos)
    - [Apertura de Aplicaciones y Juegos](#apertura-de-aplicaciones-y-juegos)
+   - [Búsqueda Rápida de Archivos y Capturas (`fd` + `grim`)](#búsqueda-rápida-de-archivos-y-capturas-fd--grim)
+   - [Cuidado y Mantenimiento Interactivo del PC (`care.js` + `upkeep.js`)](#cuidado-y-mantenimiento-interactivo-del-pc-carejs--upkeepjs)
+   - [Control de Audio, Dispositivos y Grabación (`devices.js`)](#control-de-audio-dispositivos-y-grabación-devicesjs)
+   - [Gestión de Ventanas en Niri, Setups y Modo Juego (`setups.js`)](#gestión-de-ventanas-en-niri-setups-y-modo-juego-setupsjs)
+   - [Generador de Documentos de Tareas (`tasks.js`)](#generador-de-documentos-de-tareas-tasksjs)
    - [Apertura de Páginas Web (en Chrome y/o Brave)](#apertura-de-páginas-web-en-chrome-yo-brave)
    - [Ejecución de Comandos en Terminal](#ejecución-de-comandos-en-terminal)
-   - [Recordatorios y Temporizadores](#recordatorios-y-temporizadores)
+   - [Recordatorios, Temporizadores y Pausas de Salud](#recordatorios-temporizadores-y-pausas-de-salud)
    - [Control del Sistema](#control-del-sistema)
-5. [Reconocimiento de Voz y Comandos por Micrófono](#5-reconocimiento-de-voz-y-comandos-por-micrófono)
-6. [Modelos de IA (Ollama Local & Google Gemini)](#6-modelos-de-ia-ollama-local--google-gemini)
+5. [Reconocimiento de Voz Local (`sherpa-onnx` Whisper) y Wake Word](#5-reconocimiento-de-voz-y-modo-manos-libres-wake-word-capri)
+6. [Modelos de IA (Ollama Local, Ollama Cloud, Gemini y Tool Calling)](#6-modelos-de-ia-ollama-local--google-gemini)
 7. [Integración con IDE (Antigravity & Claude Code)](#7-integración-con-ide-antigravity--claude-code)
-8. [Soporte Multi-Monitor y Niri](#8-soporte-multi-monitor-y-niri)
+8. [Soporte Multi-Monitor, Niri y Recuperación tras Suspensión](#8-soporte-multi-monitor-y-niri)
 9. [Configuración y Personalización](#9-configuración-y-personalización)
 
 ---
@@ -83,6 +88,69 @@ Capri busca automáticamente entre los accesos `.desktop` del sistema, paquetes 
 * *"Abre Dolphin"* o *"Abre archivos"* $\rightarrow$ Abre el explorador de archivos Dolphin.
 * *"Abre la terminal"* o *"Abre Kitty"* $\rightarrow$ Lanza la terminal Kitty.
 * *"Abre Balatro"*, *"Abre Brawlhalla"*, *"Abre Hollow Knight"* $\rightarrow$ Lanza el juego correspondiente en Steam.
+* *"Juega a <nombre> en Roblox"* $\rightarrow$ Busca el juego en Roblox y lanza la aplicación o su página directa.
+
+### Búsqueda Rápida de Archivos y Capturas (`fd` + `grim`)
+Capri busca archivos instantáneamente en tus carpetas de usuario utilizando **`fd`** en CachyOS (excluyendo ruido como `node_modules`, `.git` o `.cache`) y captura la pantalla de forma nativa en Wayland con **`grim`**:
+
+* *"Busca mi CV"* o *"Encuentra el archivo presupuesto"* $\rightarrow$ Muestra los archivos más recientes con botones para **Abrir** o **Ver en carpeta** (Dolphin).
+* *"Busca mis PDFs y abre la carpeta"* $\rightarrow$ Filtra por extensión (`.pdf`, imágenes, vídeos, documentos) y abre su ubicación.
+* *"Haz una captura de pantalla"* / *"Screenshot"* $\rightarrow$ Oculta temporalmente a Capri, captura el monitor con `grim` sin pedir confirmación del portal de PipeWire y guarda el PNG en `~/Pictures/Screenshots/`.
+* *"Recorta un área"* / *"Snip"* $\rightarrow$ Lanza `grim -g "$(slurp)" - | wl-copy` para copiar un recorte interactivo directo a tu portapapeles de Wayland.
+
+### Cuidado y Mantenimiento Interactivo del PC (`care.js` + `upkeep.js`)
+Todas estas consultas se ejecutan **al instante y sin depender de la IA** (funcionan incluso sin conexión a internet). Cualquier acción que cierre procesos, borre archivos o modifique el sistema muestra primero **botones de confirmación** en el chat:
+
+* **¿Por qué va lento mi PC? (`heavy`)**:
+  - *"¿Por qué va lento mi PC?"* / *"¿Qué está consumiendo RAM o CPU?"* $\rightarrow$ Cruza `ps` con `niri msg --json windows`, muestra las 3 aplicaciones que más pesan y ofrece un botón para cerrar cada una.
+* **Liberar espacio (`space`, `clean`, `trash`)**:
+  - *"Libera espacio"* / *"Limpia mi PC"* / *"Vacía la papelera"* $\rightarrow$ Calcula el tamaño de archivos temporales antiguos (`/tmp` y `~/.cache` seguros), el contenido de tu papelera XDG (`~/.local/share/Trash`) y tus 3 descargas más grandes (>100 MB), permitiendo limpiarlos o enviarlos a la papelera con un clic.
+* **Aplicaciones al inicio (`startup`, `setStartup`)**:
+  - *"¿Qué se inicia al arrancar?"* / *"Desactiva X del inicio"* $\rightarrow$ Lista las aplicaciones activas tanto en `~/.config/autostart/*.desktop` como los comandos `spawn-at-startup` de `~/.config/niri/config.kdl`, con botones para desactivarlas o reactivarlas.
+* **Actualizaciones de paquetes (`updates`, `updateAll`)**:
+  - *"Actualiza mis aplicaciones"* / *"¿Hay actualizaciones?"* $\rightarrow$ Consulta **`checkupdates`** (repositorios oficiales sin `sudo`), **`paru -Qua`** (AUR) y **`flatpak`**, y muestra un botón para actualizar todo (actualiza Flatpaks en segundo plano y abre tu terminal con `paru -Syu` mostrando el progreso en el ticker).
+* **Archivos duplicados (`duplicates`, `trashDuplicates`)**:
+  - *"Busca fotos duplicadas"* / *"Busca duplicados en mis descargas"* $\rightarrow$ Compara archivos por tamaño y hash SHA-1 (en fotos, vídeos, descargas, documentos o escritorio) y ofrece enviar todas las copias repetidas a la papelera conservando siempre el archivo original más antiguo.
+* **Diagnóstico de Internet (`internet`)**:
+  - *"Internet no funciona"* / *"Estoy sin conexión"* $\rightarrow$ Verifica paso a paso tu IP local, el ping a tu router (`ip route`), salida TCP (`1.1.1.1`), resolución DNS (vaciando la caché con `resolvectl flush-caches` si falla) y portales cautivos.
+
+### Control de Audio, Dispositivos y Grabación (`devices.js`)
+Control nativo sobre PipeWire/PulseAudio, NetworkManager, BlueZ, UDisks2 y Wayland:
+
+* **Salidas de Audio (`pactl`)**:
+  - *"Pon el sonido en mis auriculares"* / *"Cambia el sonido a los altavoces"* / *"Salidas de audio"* $\rightarrow$ Detecta tus dispositivos reales en PipeWire, cambia el sink por defecto y mueve al vuelo las aplicaciones que estén reproduciendo audio.
+* **Micrófono (`wpctl`)**:
+  - *"Silencia mi micrófono"* / *"Activa mi micrófono"* $\rightarrow$ Silencia o reactiva `@DEFAULT_AUDIO_SOURCE@`.
+* **Wi-Fi y Bluetooth (`nmcli` / `bluetoothctl`)**:
+  - *"Apaga el Wi-Fi"* / *"Enciende el Bluetooth"* $\rightarrow$ Activa o desactiva la radio correspondiente en tiempo real.
+* **Memorias USB (`lsblk` + `gio` / `udisksctl`)**:
+  - *"Expulsa mi USB"* / *"Desmonta sdb1"* $\rightarrow$ Lista las memorias USB montadas y las desmonta de forma segura sin requerir `sudo`, avisándote si algún programa tiene archivos abiertos en ellas.
+* **Brillo de pantalla (`/sys/class/backlight`)**:
+  - *"Baja el brillo"* / *"Pon el brillo al 60%"* $\rightarrow$ Ajusta el brillo en pantallas integradas (`eDP-1`).
+* **Grabación de Pantalla en Wayland (`wf-recorder`)**:
+  - *"Graba mi pantalla"* / *"Detén la grabación"* / *"Haz un clip"* $\rightarrow$ Inicia o detiene la grabación en `~/Videos/Captures/` usando `wf-recorder`.
+
+### Gestión de Ventanas en Niri, Setups y Modo Juego (`setups.js`)
+Adaptado específicamente al compositor de columnas deslizables (*scrollable tiling*) **Niri**:
+
+* **Dividir pantalla lado a lado (`arrange`)**:
+  - *"Pon Ferdium a la izquierda y Chrome a la derecha"* $\rightarrow$ Enfoca ambas ventanas en Niri, ajusta sus columnas al `50%` (`set-column-width 50%`), las coloca en las columnas 1 y 2 y las centra en pantalla (`center-visible-columns`).
+* **Despejar / Mostrar vista general (`tidy`)**:
+  - *"Despeja mis ventanas"* / *"Restaura mis ventanas"* $\rightarrow$ Abre o cierra el Overview nativo de Niri (`open-overview` / `close-overview`).
+* **Mover aplicaciones entre pantallas (`toScreen`)**:
+  - *"Mueve Chrome a la otra pantalla"* / *"Pasa Discord al monitor 2"* $\rightarrow$ Mueve la columna completa al monitor indicado (`move-column-to-monitor`).
+* **Recuperar / Centrar ventanas (`rescue`)**:
+  - *"Perdí una ventana"* $\rightarrow$ Devuelve ventanas flotantes al layout de columnas y centra la columna activa en Niri (`center-column`).
+* **Guardar y lanzar Setups (`remember`, `launchSetup`, `setups`)**:
+  - *"Guarda mi setup de trabajo"* / *"Guarda mi setup de gaming"* $\rightarrow$ Memoriza todas las aplicaciones abiertas en Niri, su monitor, número de workspace, índice de columna, ancho de columna y nivel de volumen.
+  - *"Lanza mi setup de trabajo"* / *"¿Cuáles son mis setups?"* $\rightarrow$ Abre las aplicaciones que no estén en ejecución y coloca cada ventana en su monitor, workspace y columna correspondientes.
+* **Modo Juego (`gameMode`, `setGameClose`)**:
+  - *"En modo juego, cierra Chrome y Ferdium"* $\rightarrow$ Configura qué aplicaciones pesadas cerrar al jugar.
+  - *"Modo juego"* $\rightarrow$ Cambia el perfil de energía de CachyOS a **`performance`** (`powerprofilesctl set performance`), cierra las apps configuradas y pliega a Capri en su biochip.
+  - *"Sal del modo juego"* / *"Fin del modo juego"* $\rightarrow$ Restaura el perfil de energía anterior (`balanced`), vuelve a abrir las aplicaciones que había cerrado y despliega a Capri.
+
+### Generador de Documentos de Tareas (`tasks.js`)
+* *"Genera un archivo de tareas para el proyecto X: ..."* $\rightarrow$ Crea automáticamente un documento estructurado en Markdown (`TAREAS-*.md`) dentro de la carpeta del proyecto correspondiente en `/run/media/nikkurek/FILES/dev`, con botones directos en el chat para abrir el archivo o ver su carpeta.
 
 ### Apertura de Proyectos de Desarrollo en Antigravity IDE (`agy`)
 Capri está sincronizada con tu directorio de desarrollo local (`/run/media/nikkurek/FILES/dev`) y con tu atajo de Wofi (<kbd>Mod</kbd>+<kbd>P</kbd>). Puedes pedirle por voz o por chat que abra cualquier proyecto directamente en **Antigravity IDE** (`agy`), o que invoque el menú interactivo de Wofi:
@@ -158,14 +226,17 @@ Cuando una orden no está en la lista de comandos fijos, puedes usar el prefijo 
 
 > **Nota:** La terminal se ejecuta manteniendo la salida visible (`exec bash`), permitiéndote ver los resultados sin que la ventana se cierre de golpe.
 
-### Recordatorios y Temporizadores
-* *"Recuérdame en 20 minutos revisar el despliegue"* $\rightarrow$ Capri programa una alarma con fecha/hora y te avisará con voz y animación.
+### Recordatorios, Temporizadores y Pausas de Salud
+* *"Recuérdame en 20 minutos revisar el despliegue"* $\rightarrow$ Capri programa una alarma con fecha/hora y te avisará con voz y animación (con botón para cancelar).
 * *"Temporizador 5 minutos"* $\rightarrow$ Activa una cuenta regresiva visible en su ticker superior.
+* **Pausas de Salud (`breaks.js`)**: Si llevas 2 horas seguidas activo frente al PC sin tomar un descanso real (y no estás a mitad de un juego a pantalla completa), Capri te recordará levantarte, estirar y beber agua. Puedes activarlo o desactivarlo desde su menú contextual (*Pausas de salud*).
 
 ### Control del Sistema
-* *"Silencia el sonido"* / *"Quita el silencio"*
-* *"Modo oscuro"* / *"Modo claro"*
-* *"Apaga la PC en 30 minutos"* (aparece botón de confirmación en el panel para evitar acciones accidentales).
+* *"Pon el volumen al 40"* / *"Silencia el sonido"* / *"Quita el silencio"* (`wpctl` sobre `@DEFAULT_AUDIO_SINK@`).
+* *" ¿Cuánta batería me queda?"*, *"¿Cuánto espacio libre tengo en el disco?"*, *"¿Cuánta RAM estoy usando?"*, *"¿Cuál es mi IP?"*.
+* *"Modo oscuro"* / *"Modo claro"* (`gsettings color-scheme`).
+* *"Bloquea mi PC"* (`loginctl lock-session`) / *"Suspende mi PC"* (`systemctl suspend`).
+* *"Apaga la PC en 30 minutos"* / *"Cancela el apagado"* (muestra cuenta regresiva en el ticker y botón de confirmación antes de programar `systemctl poweroff`/`reboot`).
 
 ---
 
@@ -199,10 +270,10 @@ El micrófono se mantiene **siempre abierto y atento en segundo plano**:
 2. **Atajo Global**: Presiona <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd> en cualquier momento para activar o pausar el micrófono.
 3. **Bandeja del Sistema**: Clic derecho en el icono de la bandeja $\rightarrow$ *🎙️ Reconocimiento por voz*.
 
-### Arquitectura de Escucha Continua
-* **VAD (Voice Activity Detection)**: Análisis en tiempo real de volumen RMS para detectar habla humana. En momentos de silencio o ruido de fondo, el consumo de CPU es imperceptible y no se realizan peticiones de red.
-* **Detección Automática de Pausa**: Tras ~750ms de pausa al terminar de hablar, Capri segmenta el audio y procesa la frase.
-* **STT Multimodal de Ultra Baja Latencia**: Transcripción rápida mediante Gemini Flash / Web Speech para responder casi instantáneamente.
+### Arquitectura de Escucha Continua y STT Local (`sherpa-onnx`)
+* **VAD Adaptativo (Voice Activity Detection)**: Análisis en tiempo real con `AudioWorklet` (`vad-processor.js`) y normalización de ganancia para detectar habla humana sin consumir CPU en silencio.
+* **Transcripción 100% Local con Whisper (`src/main/ai/local-stt.js`)**: Utiliza **`sherpa-onnx-node`** (`whisper-tiny` multi-idioma en ONNX) directamente en CPU local para transcribir tu voz al instante sin latencia de red ni consumo de cuota externa.
+* **Seguimiento Continuo (*Follow-up*)**: Tras responderte a un comando por voz, Capri mantiene el micrófono en escucha directa durante unos segundos por si quieres darle una segunda orden seguida sin repetir *"Capri"*.
 
 ### Ejemplos de comandos hablados
 * 🗣️ *"Abre Chrome"* $\rightarrow$ Inicia Google Chrome.
@@ -222,19 +293,21 @@ El micrófono se mantiene **siempre abierto y atento en segundo plano**:
 
 ---
 
-## 6. Modelos de IA (Ollama Local & Google Gemini)
+## 6. Modelos de IA (Ollama Local, Ollama Cloud, Gemini y Tool Calling)
 
-Capri cuenta con un sistema híbrido de inteligencia artificial:
+Capri cuenta con un sistema híbrido de inteligencia artificial con soporte de **Tool Calling** y **Memoria a Largo Plazo en SQLite**:
 
-
-1. **Ollama (100% Local y Privado)**:
-   - Utiliza modelos locales como `llama3:latest`, `qwen`, `mistral`, etc.
-   - Cuenta con precarga permanente (`keep_alive: -1`) para que responda instantáneamente sin tiempos de espera.
-2. **Google Gemini Flash / Pro (Nube)**:
-   - Respuestas de alta velocidad y razonamiento complejo.
-   - Habilita la capacidad de visión: *"Mira mi pantalla"* tomará una captura y Capri analizará lo que estás programando o viendo.
-3. **Selector de Proveedor**:
-   - Configurable fácilmente desde el archivo `config.json` o desde el menú contextual en la bandeja del sistema.
+1. **Ollama Local (`llama3.2:1b`, `llama3`, etc.)**:
+   - Corre 100% en tu máquina con descarga automática de RAM tras inactividad (`OLLAMA_KEEP_ALIVE=5m` por defecto) para no saturar tu CPU.
+2. **Ollama Cloud Gratuito (`:cloud`)**:
+   - Si inicias sesión en tu cuenta de Ollama, Capri detecta automáticamente los modelos gratuitos en la nube de Ollama y, si alguno alcanza límite de uso (`busy`), hace fallback transparente a tu modelo local `llama3.2:1b` sin interrumpir el chat.
+3. **Google Gemini Flash / Pro (Nube)**:
+   - Respuestas de alta velocidad, razonamiento y visión multimodal: *"Mira mi pantalla"* captura tu escritorio con `grim` y analiza lo que estás viendo.
+4. **Herramientas del Sistema (*Tool Calling*)**:
+   - `recordar_hecho`: Guarda preferencias y datos importantes del usuario en una base de datos SQLite local (`memory.js`) y los recupera por contexto.
+   - `observar_camara`: Captura un fotograma de tu webcam (`vision.js`) cuando le pides explícitamente que mire algo físico (*"mira esto"*).
+   - `buscar_internet`: Consulta información en tiempo real en la web (`web.js`).
+   - `controlar_entorno`: Lista ventanas abiertas en Niri, lanza programas, enfoca/cierra ventanas o cambia de workspace (`windows.js`).
 
 ---
 
@@ -271,14 +344,16 @@ Capri actúa como una extensión viva de tu entorno de desarrollo mediante su se
 * **Traspaso de Pantalla**:
   - Si arrojas a Capri contra el borde que conecta con tu segundo monitor, saltará a través del borde y aterrizará en la otra pantalla.
   - Al cambiar el foco de monitor en Niri, Capri puede configurarse para acompañarte al monitor activo.
-* **Reglas de Ventana Niri**:  
-  La ventana está registrada como flotante pura sin bordes ni sombras para integrarse de forma invisible sobre el fondo de escritorio.
+* **Reglas de Ventana Niri y Click-Through con `XShape`**:  
+  La ventana está registrada como flotante sin bordes ni sombras, aplicando máscaras dinámicas `XShape` sobre XWayland para permitir clics limpios a través de las zonas transparentes.
+* **Recuperación Automática tras Suspensión (`powerMonitor` + WebGL)**:  
+  Al despertar el equipo de suspensión (`resume`) o desbloquear la sesión (`unlock-screen`), Capri re-sincroniza automáticamente su posición en Niri, refresca el mapa de columnas, rearma la máscara `XShape` y restaura las texturas/shaders si hubo reinicio del contexto WebGL.
 
 ---
 
 ## 9. Configuración y Personalización
 
-La configuración se almacena en `~/.config/capri-desktop/config.json` y en `config/commands.json` dentro del repositorio:
+La configuración se almacena en `~/.config/capri-desktop/config.json` (incluyendo tema visual **Night City** o **Classique**, tus `setups` guardados, lista `gameClose` del modo juego, recordatorios, apodo y vínculo) y en `config/commands.json` dentro del repositorio:
 
 ### `config/commands.json` (Comandos Rápidos Personalizados)
 Puedes añadir cualquier aplicación o script que quieras que Capri reconozca:
@@ -308,5 +383,5 @@ Puedes añadir cualquier aplicación o script que quieras que Capri reconozca:
 ```
 
 ---
-*Manual generado para Capri Desktop v0.5.1 en CachyOS / Niri Wayland.*
+*Manual actualizado para Capri Desktop v0.5.2 en CachyOS / Niri Wayland.*
 

@@ -29,6 +29,7 @@ const launcher = require('./launcher');
 const { loadEnv } = require('./env');
 const ai = require('./ai');
 const apps = require('./apps');
+const files = require('./files');
 const system = require('./system');
 const tasks = require('./tasks');
 const { createBridge } = require('./bridge');
@@ -305,6 +306,7 @@ function rearmOverlay() {
   }
   overlay.setAlwaysOnTop(true, 'screen-saver');
   fitOverlay();
+  windowWatch?.refresh();
   sendCommand('rearmed');
 }
 
@@ -689,10 +691,18 @@ function registerIpc() {
     try {
       const sendDelta = (text) => overlay?.webContents.send('chat:delta', { id, text });
       const onToolStatus = (data) => overlay?.webContents.send('tool-status', data);
-      const text = await ai.chat({ messages, provider: cfg.aiProvider, onToolStatus }, sendDelta, abort.signal);
+      const text = await ai.chat(
+        { messages, provider: cfg.aiProvider, model: cfg.ollamaModel, onToolStatus },
+        sendDelta,
+        abort.signal
+      );
       return { ok: true, text };
     } catch (err) {
-      return { ok: false, error: abort.signal.aborted ? 'stopped' : err.message };
+      return {
+        ok: false,
+        error: abort.signal.aborted ? 'stopped' : err.message,
+        code: abort.signal.aborted ? null : (err.code || null),
+      };
     } finally {
       chats.delete(id);
     }
@@ -727,10 +737,12 @@ function registerIpc() {
   ipcMain.handle('look:say', (_e, request) => sayAboutSnap(request || {}));
   ipcMain.handle('look:where', () => {
     const cfg = config.load();
+    const ollamaModel = cfg.ollamaModel || process.env.OLLAMA_MODEL || 'llama3.2:1b';
+    const isOllamaCloud = cfg.aiProvider === 'ollama' && ai.ollama.isCloud(ollamaModel);
     return {
-      local: cfg.aiProvider === 'ollama',
-      provider: cfg.aiProvider === 'gemini' ? 'Google Gemini Flash' : 'Ollama local',
-      model: cfg.aiProvider === 'gemini' ? ai.gemini.getModel() : (process.env.OLLAMA_MODEL || 'llama3.2:1b')
+      local: cfg.aiProvider === 'ollama' && !isOllamaCloud,
+      provider: cfg.aiProvider === 'gemini' ? 'Google Gemini Flash' : (isOllamaCloud ? 'Ollama Cloud' : 'Ollama local'),
+      model: cfg.aiProvider === 'gemini' ? ai.gemini.getModel() : ollamaModel,
     };
   });
   ipcMain.on('overlay:focus', (_e, on) => {
@@ -802,7 +814,10 @@ function registerIpc() {
     });
     return total > 0 ? Math.round(((total - idle) / total) * 100) : 0;
   });
-  ipcMain.handle('pc:do', (_e, req) => Promise.resolve(system.act(req, { display: targetDisplay() })).catch(() => null));
+  ipcMain.handle('pc:do', (_e, req) => Promise.resolve(system.act(req, {
+    display: targetDisplay(),
+    progress: (p) => overlay?.webContents.send('pc:progress', p),
+  })).catch(() => null));
   ipcMain.handle('apps:list', () => apps.list());
   ipcMain.handle('apps:find', (_e, wanted) => apps.find(wanted));
   ipcMain.handle('apps:close', (_e, { name, force }) => apps.close(name, { force }));
@@ -818,14 +833,13 @@ function registerIpc() {
     const ok = await launcher.openUrl(url);
     return ok ? { title: query } : null;
   });
-  ipcMain.handle('files:open', async (_e, { file, reveal }) => {
-    try {
-      if (reveal) shell.showItemInFolder(file);
-      else await shell.openPath(file);
-      return true;
-    } catch {
-      return false;
-    }
+  ipcMain.handle('files:search', (_e, query) => files.search(query).catch(() => []));
+  ipcMain.handle('files:open', (_e, { file, reveal }) => files.open(String(file), { reveal: Boolean(reveal) }).then(() => true, () => false));
+  ipcMain.handle('files:screenshot', () => files.screenshot(targetDisplay()).catch(() => null));
+  ipcMain.handle('web:search', (_e, query) => {
+    const q = String(query || '').trim().slice(0, 300);
+    if (!q) return false;
+    return launcher.openUrl(`https://www.google.com/search?q=${encodeURIComponent(q)}`);
   });
   ipcMain.handle('tasks:generate', async (_e, req) => tasks.generateTasksMd(req));
 }
@@ -902,6 +916,10 @@ function main() {
     screen.on('display-metrics-changed', screensChanged);
     screen.on('display-added', screensChanged);
     screen.on('display-removed', screensChanged);
+
+    // Tras salir de suspensión o desbloquear pantalla en CachyOS/Niri, re-sincronizar posición y máscara XShape
+    powerMonitor.on('resume', () => setTimeout(rearmOverlay, 2000));
+    powerMonitor.on('unlock-screen', () => setTimeout(rearmOverlay, 1000));
   });
 
   app.on('will-quit', () => {

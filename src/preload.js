@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld('host', {
   pcIdle: () => ipcRenderer.invoke('pc:idle'),
   cpu: () => ipcRenderer.invoke('pc:cpu'),
   pcDo: (req) => ipcRenderer.invoke('pc:do', req),
+  onPcProgress: on('pc:progress'),
   openOllama: () => ipcRenderer.send('chat:ollama'),
   setupInfo: () => ipcRenderer.invoke('setup:info'),
   ollamaState: () => ipcRenderer.invoke('setup:ollama'),

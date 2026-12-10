@@ -17,6 +17,10 @@ const DEFAULTS = {
   visible: true,
   compact: true,     // small widget box vs fullscreen
   theme: 'nightcity', // 'nightcity' | 'classic'
+  breaks: true,      // pausas de salud tras dos horas sin descanso (breaks.js)
+  setups: {},        // setups guardados por nombre (setups.js)
+  gameClose: [],     // apps a cerrar al activar el modo juego
+  gameMode: null,    // estado activo del modo juego: { plan, closed, since }
 };
 
 let cache = null;

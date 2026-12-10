@@ -10,6 +10,9 @@ const os = require('node:os');
 const { execFile, exec } = require('node:child_process');
 const { shell, screen } = require('electron');
 const apps = require('./apps');
+const upkeep = require('./upkeep');
+const devices = require('./devices');
+const setups = require('./setups');
 
 const WIN = process.platform === 'win32';
 const LINUX = process.platform === 'linux';
@@ -19,6 +22,7 @@ const SETTINGS = {
   bluetooth: 'bluetooth', sound: 'sound', wifi: 'network-wifi', network: 'network-status', update: 'windowsupdate',
   display: 'display', notifications: 'notifications', mouse: 'mousetouchpad', power: 'powersleep',
   battery: 'batterysaver', background: 'personalization-background', storage: 'storagesense',
+  gaming: 'gaming-gamedvr',
 };
 
 const run = (file, args) => new Promise((resolve) => {
@@ -190,6 +194,9 @@ async function snip() {
 
 // Every window down to the taskbar (your desktop shows), or back up.
 async function tidy(back = false) {
+  if (LINUX) {
+    return run('niri', ['msg', 'action', back ? 'close-overview' : 'open-overview']);
+  }
   if (!WIN) return false;
   return apps.powershell(`(New-Object -ComObject Shell.Application).${back ? 'UndoMinimizeALL' : 'MinimizeAll'}()`).then(() => true, () => false);
 }
@@ -197,7 +204,21 @@ async function tidy(back = false) {
 // The window of app `name` on the left or right half of the screen she's on (its frame's
 // invisible edges taken into account, so it fills it).
 async function arrange(name, side, display) {
-  if (!WIN || !['left', 'right'].includes(side)) return null;
+  if (!['left', 'right'].includes(side)) return null;
+  if (LINUX) {
+    const app = await apps.find(name).catch(() => null);
+    if (!app?.id) return { found: false };
+    await run('niri', ['msg', 'action', 'focus-window', '--id', String(app.id)]);
+    await run('niri', ['msg', 'action', 'set-column-width', '50%']);
+    if (side === 'left') {
+      await run('niri', ['msg', 'action', 'move-column-to-first']);
+    } else {
+      await run('niri', ['msg', 'action', 'move-column-to-index', '2']);
+    }
+    await run('niri', ['msg', 'action', 'center-visible-columns']);
+    return { found: true, name: app.name };
+  }
+  if (!WIN) return null;
   const app = await apps.find(name).catch(() => null);
   if (!app?.ids?.length) return { found: false };
   const work = screen.dipToScreenRect(null, display.workArea);
@@ -280,9 +301,53 @@ async function power(action, seconds = 60) {
   return false;
 }
 
+// Resumen compacto de duplicados para el chat: { copies, wasted (bytes), first }
+const shortly = (groups) => ({
+  copies: groups.reduce((n, g) => n + g.files.length - 1, 0),
+  wasted: groups.reduce((n, g) => n + g.size * (g.files.length - 1), 0),
+  first: groups[0]?.files[1] || null,
+});
+
+const num = (v) => (Number.isFinite(v) ? v : null);
+const WHERE = new Set(['pictures', 'videos', 'downloads', 'documents', 'desktop']);
+
 // One way in, from her chat (main.js): only these, with only what each takes.
-function act(req = {}, { display } = {}) {
+function act(req = {}, { display, progress = () => {} } = {}) {
+  const where = WHERE.has(req.where) ? req.where : 'pictures';
   switch (req.action) {
+    // Mantenimiento y cuidado del PC (upkeep.js)
+    case 'heavy': return upkeep.heavy();
+    case 'space': return upkeep.space();
+    case 'clean': return upkeep.clean();
+    case 'trash': return upkeep.trash(String(req.path || ''));
+    case 'startup': return upkeep.startup();
+    case 'setStartup': return upkeep.setStartup(String(req.name || ''), Boolean(req.on));
+    case 'updates': return upkeep.updates();
+    case 'updateAll': return upkeep.updateAll((p) => progress({ kind: 'update', ...p }));
+    case 'duplicates': return upkeep.duplicates(where, (p) => progress({ kind: 'duplicates', ...p })).then(shortly);
+    case 'trashDuplicates': return upkeep.trashDuplicates(where);
+    case 'internet': return upkeep.internet();
+    // Audio y dispositivos (devices.js)
+    case 'outputs': return devices.outputs();
+    case 'useOutput': return devices.useOutput(String(req.id || ''));
+    case 'mic': return devices.mic(typeof req.mute === 'boolean' ? req.mute : null);
+    case 'radio': return devices.radio(req.kind === 'wifi' ? 'wifi' : 'bluetooth', typeof req.on === 'boolean' ? req.on : null);
+    case 'usb': return devices.usbDrives();
+    case 'eject': return devices.eject(String(req.letter || ''));
+    case 'brightness': return devices.brightness({ level: num(req.level), by: num(req.by) });
+    case 'gameBar': return devices.gameBar(req.what === 'record' ? 'record' : 'clip');
+    // Ventanas, Setups y Modo Juego en Niri/CachyOS (setups.js)
+    case 'rescue': return setups.rescue(display);
+    case 'toScreen': return setups.toScreen(String(req.name || '').slice(0, 80), Number.isInteger(req.index) ? req.index : null);
+    case 'remember': return volume().then((v) => setups.remember(String(req.name || ''), v?.level ?? null));
+    case 'launchSetup': return setups.launchSetup(String(req.name || '')).then(async (r) => {
+      if (Number.isFinite(r.volume)) await volume({ level: r.volume });
+      return r;
+    });
+    case 'setups': return { names: setups.setupNames() };
+    case 'gameMode': return setups.gameMode(Boolean(req.on));
+    case 'gameClose': return setups.setGameClose(Array.isArray(req.apps) ? req.apps : []);
+    // Ajustes y sistema
     case 'settings': return settings(String(req.page));
     case 'info': return info(String(req.what));
     case 'volume': return volume({ level: Number.isFinite(req.level) ? req.level : null, mute: typeof req.mute === 'boolean' ? req.mute : null });

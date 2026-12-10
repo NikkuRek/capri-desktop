@@ -167,15 +167,34 @@ async function status(cfg = {}) {
     };
   }
 
-  // Ollama local
+  // Ollama local o Ollama Cloud gratuito
   try {
     const list = await ollama.models();
-    if (!list.length) {
-      return { ok: false, provider: 'ollama', error: 'no_model', model: 'llama3.2:1b' };
+    const acct = await ollama.account().catch(() => null);
+    const signedIn = Boolean(acct?.name);
+    let freeCloud = [];
+    if (signedIn && (!list.length || ollama.isCloud(cfg.ollamaModel) || ollama.isCloud(process.env.OLLAMA_MODEL))) {
+      freeCloud = await ollama.freeModels().catch(() => []);
     }
-    const chosen = list.find((m) => m.includes('1b')) || list.find((m) => m.startsWith('llama3.2')) || list[0];
+    const allModels = [...new Set([...list, ...freeCloud])];
+    if (!allModels.length) {
+      return { ok: false, provider: 'ollama', error: 'no_model', model: 'llama3.2:1b', account: acct };
+    }
+    const wanted = cfg.ollamaModel || process.env.OLLAMA_MODEL;
+    const chosen = (wanted && allModels.includes(wanted) ? wanted : null)
+      || list.find((m) => m.includes('1b'))
+      || list.find((m) => m.startsWith('llama3.2'))
+      || list[0]
+      || freeCloud[0];
     ollama.warm(chosen);
-    return { ok: true, provider: 'ollama', model: chosen, list };
+    return {
+      ok: true,
+      provider: 'ollama',
+      model: chosen,
+      cloud: ollama.isCloud(chosen),
+      account: acct,
+      list: allModels,
+    };
   } catch (err) {
     return { ok: false, provider: 'ollama', error: 'offline', message: err.message, model: 'llama3.2:1b' };
   }
@@ -201,11 +220,28 @@ async function chat({ messages, provider: reqProvider, model, onToolStatus }, on
       signal
     );
   } else {
-    return ollama.chat(
-      { messages: enrichedMessages, model, tools: SYSTEM_TOOLS, onToolCall: notifyToolCall },
-      onDelta,
-      signal
-    );
+    try {
+      return await ollama.chat(
+        { messages: enrichedMessages, model, tools: SYSTEM_TOOLS, onToolCall: notifyToolCall },
+        onDelta,
+        signal
+      );
+    } catch (err) {
+      // Si el modelo de Ollama Cloud falla por límite (busy) o sesión (signin), caer a modelo local si existe
+      if (ollama.isCloud(model || process.env.OLLAMA_MODEL) && ['busy', 'signin', 'gone'].includes(err?.code)) {
+        const localList = (await ollama.models().catch(() => [])).filter((m) => !ollama.isCloud(m));
+        const fallback = localList.find((m) => m.includes('1b')) || localList.find((m) => m.startsWith('llama3.2')) || localList[0];
+        if (fallback) {
+          console.warn(`[capri:ollama] Modelo cloud no disponible (${err.code}), usando fallback local: ${fallback}`);
+          return ollama.chat(
+            { messages: enrichedMessages, model: fallback, tools: SYSTEM_TOOLS, onToolCall: notifyToolCall },
+            onDelta,
+            signal
+          );
+        }
+      }
+      throw err;
+    }
   }
 }
 

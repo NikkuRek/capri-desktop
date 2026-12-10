@@ -63,7 +63,18 @@ async function find(wanted) {
 
 async function close(name, { force = false } = {}) {
   const app = await find(name);
-  if (!app) return { running: false };
+  if (!app) {
+    // Fallback por nombre de proceso si fue detectado por `ps` (upkeep.heavy)
+    const rawName = String(name || '').trim();
+    if (!rawName || KEEP.has(rawName.toLowerCase())) return { running: false };
+    try {
+      spawnSync('pkill', [force ? '-9' : '-15', '-i', rawName], { timeout: 1500 });
+      const check = spawnSync('pgrep', ['-i', rawName], { timeout: 1000 });
+      return { running: check.status === 0 };
+    } catch {
+      return { running: false };
+    }
+  }
 
   try {
     if (force && app.pid) {
@@ -77,7 +88,8 @@ async function close(name, { force = false } = {}) {
       }
     }
 
-    // Verificar si sigue en ejecución
+    // Esperar brevemente a que Niri procese el cierre
+    await new Promise((r) => setTimeout(r, 250));
     const still = (await list()).some((a) => a.id === app.id);
     return { running: still };
   } catch (err) {
