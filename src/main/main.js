@@ -87,7 +87,8 @@ async function sayAboutSnap({ id, persona, prompt }) {
   snaps.delete(id);
   if (!image) return { ok: false, error: 'La captura de pantalla expiró' };
   const cfg = config.load();
-  if ((cfg.aiProvider || 'gemini') === 'gemini') {
+  const provider = ai.resolveProvider(cfg);
+  if (provider === 'gemini') {
     const apiKey = ai.gemini.getApiKey();
     if (!apiKey) return { ok: false, code: 'noai', error: 'Falta GEMINI_API_KEY en .env' };
     const model = ai.gemini.getModel();
@@ -135,6 +136,8 @@ async function sayAboutSnap({ id, persona, prompt }) {
     } catch (err) {
       return { ok: false, error: err.message, model };
     }
+  } else if (provider === 'openrouter') {
+    return ai.openrouter.vision({ persona, prompt, imageBase64: image, model: cfg.openrouterModel });
   } else {
     return { ok: false, code: 'novision', model: 'Ollama Llama 3' };
   }
@@ -488,6 +491,12 @@ function rebuildTray() {
           click: () => updateConfig({ aiProvider: 'gemini' }),
         },
         {
+          label: t.providerOpenRouter || 'OpenRouter (Gratis / Multi-modelo)',
+          type: 'radio',
+          checked: cfg.aiProvider === 'openrouter',
+          click: () => updateConfig({ aiProvider: 'openrouter' }),
+        },
+        {
           label: t.providerOllama || 'Llama 3 (Ollama local)',
           type: 'radio',
           checked: cfg.aiProvider === 'ollama',
@@ -703,8 +712,11 @@ function registerIpc() {
     try {
       const sendDelta = (text) => overlay?.webContents.send('chat:delta', { id, text });
       const onToolStatus = (data) => overlay?.webContents.send('tool-status', data);
+      const model = provider === 'ollama'
+        ? cfg.ollamaModel
+        : (provider === 'openrouter' ? cfg.openrouterModel : undefined);
       const text = await ai.chat(
-        { messages, provider, model: provider === 'ollama' ? cfg.ollamaModel : undefined, onToolStatus },
+        { messages, provider, model, onToolStatus },
         sendDelta,
         abort.signal
       );
@@ -749,12 +761,19 @@ function registerIpc() {
   ipcMain.handle('look:say', (_e, request) => sayAboutSnap(request || {}));
   ipcMain.handle('look:where', () => {
     const cfg = config.load();
+    const provider = ai.resolveProvider(cfg);
+    if (provider === 'gemini') {
+      return { local: false, provider: 'Google Gemini 4 Hydrogen', model: ai.gemini.getModel() };
+    }
+    if (provider === 'openrouter') {
+      return { local: false, provider: 'OpenRouter', model: cfg.openrouterModel || ai.openrouter.getModel() };
+    }
     const ollamaModel = cfg.ollamaModel || process.env.OLLAMA_MODEL || 'llama3.2:1b';
-    const isOllamaCloud = cfg.aiProvider === 'ollama' && ai.ollama.isCloud(ollamaModel);
+    const isOllamaCloud = ai.ollama.isCloud(ollamaModel);
     return {
-      local: cfg.aiProvider === 'ollama' && !isOllamaCloud,
-      provider: cfg.aiProvider === 'gemini' ? 'Google Gemini 4 Hydrogen' : (isOllamaCloud ? 'Ollama Cloud' : 'Ollama local'),
-      model: cfg.aiProvider === 'gemini' ? ai.gemini.getModel() : ollamaModel,
+      local: !isOllamaCloud,
+      provider: isOllamaCloud ? 'Ollama Cloud' : 'Ollama local',
+      model: ollamaModel,
     };
   });
   ipcMain.on('overlay:focus', (_e, on) => {

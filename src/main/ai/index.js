@@ -4,6 +4,7 @@
 // Soporta Google Gemini 4 Hydrogen y Llama 3 (Ollama local).
 
 const gemini = require('./gemini');
+const openrouter = require('./openrouter');
 const ollama = require('./ollama');
 const localStt = require('./local-stt');
 const memory = require('../memory');
@@ -148,11 +149,13 @@ async function handleToolCall(name, args = {}) {
 }
 
 function resolveProvider(cfg = {}) {
-  if (cfg.aiProvider === 'gemini' || cfg.aiProvider === 'ollama') {
+  if (cfg.aiProvider === 'gemini' || cfg.aiProvider === 'openrouter' || cfg.aiProvider === 'ollama') {
     return cfg.aiProvider;
   }
-  // Si no está especificado explícitamente, preferir Gemini si hay API key configurada
-  return gemini.getApiKey() ? 'gemini' : 'ollama';
+  // Si no está especificado explícitamente, preferir Gemini, luego OpenRouter, luego Ollama
+  if (gemini.getApiKey()) return 'gemini';
+  if (openrouter.getApiKey()) return 'openrouter';
+  return 'ollama';
 }
 
 async function status(cfg = {}) {
@@ -164,6 +167,15 @@ async function status(cfg = {}) {
       ...s,
       provider: 'gemini',
       model: s.model || gemini.getModel(),
+    };
+  }
+
+  if (provider === 'openrouter') {
+    const s = await openrouter.checkStatus();
+    return {
+      ...s,
+      provider: 'openrouter',
+      model: s.model || openrouter.getModel(),
     };
   }
 
@@ -201,7 +213,7 @@ async function status(cfg = {}) {
 }
 
 async function chat({ messages, provider: reqProvider, model, onToolStatus }, onDelta, signal) {
-  const provider = reqProvider || (gemini.getApiKey() ? 'gemini' : 'ollama');
+  const provider = reqProvider || (gemini.getApiKey() ? 'gemini' : (openrouter.getApiKey() ? 'openrouter' : 'ollama'));
   const enrichedMessages = injectMemoryContext(messages);
 
   const notifyToolCall = async (name, args) => {
@@ -215,6 +227,12 @@ async function chat({ messages, provider: reqProvider, model, onToolStatus }, on
 
   if (provider === 'gemini') {
     return gemini.chat(
+      { messages: enrichedMessages, model, tools: SYSTEM_TOOLS, onToolCall: notifyToolCall },
+      onDelta,
+      signal
+    );
+  } else if (provider === 'openrouter') {
+    return openrouter.chat(
       { messages: enrichedMessages, model, tools: SYSTEM_TOOLS, onToolCall: notifyToolCall },
       onDelta,
       signal
@@ -276,6 +294,7 @@ module.exports = {
   transcribeAudio,
   warmOllama,
   gemini,
+  openrouter,
   ollama,
   localStt,
 };

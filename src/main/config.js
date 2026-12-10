@@ -6,7 +6,7 @@ const { app } = require('electron');
 
 const DEFAULTS = {
   mode: 'full',      // 'only-view' vs 'full' (con IA, shell e IDE)
-  aiProvider: 'gemini', // 'gemini' | 'ollama'
+  aiProvider: 'gemini', // 'gemini' | 'openrouter' | 'ollama'
   scale: 0.6,        // sprite scale, 0.6 ≈ 250px tall
   muted: false,
   volume: 0.7,
