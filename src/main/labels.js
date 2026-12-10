@@ -11,7 +11,7 @@ const TRAY = {
     modeFull: 'Full Version',
     chat: 'Hablar con Capri',
     provider: 'Proveedor de IA',
-    providerGemini: 'Google Gemini Flash',
+    providerGemini: 'Google Gemini 4 Hydrogen',
     providerOllama: 'Llama 3 (Ollama local)',
     commands: 'Comandos rápidos',
     cmdBrave: 'Abrir Brave Browser',

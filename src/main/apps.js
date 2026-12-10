@@ -4,6 +4,7 @@
 // Permite listar ventanas activas, buscar por nombre y cerrarlas a petición del usuario.
 
 const { execSync, spawnSync } = require('node:child_process');
+const bilingual = require('./bilingual');
 
 const KEEP = new Set([
   'capri', 'electron', 'systemd', 'waybar', 'niri', 'noctalia', 'pipewire', 'wireplumber',
@@ -45,15 +46,23 @@ async function list() {
 const simple = (text) => String(text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 
 async function find(wanted) {
-  const key = simple(wanted);
+  const normalizedWanted = bilingual.normalizeBilingualText(wanted);
+  const key = simple(normalizedWanted);
   if (key.length < 2) return null;
 
   const apps = await list();
   const score = (app) => {
-    const names = [simple(app.name), simple(app.label)].filter(Boolean);
-    if (names.includes(key)) return 3;
-    if (names.some((n) => n.startsWith(key) || key.startsWith(n))) return 2;
-    if (key.length >= 3 && names.some((n) => n.includes(key) || key.includes(n))) return 1;
+    const rawNames = [app.name, app.label].filter(Boolean);
+    const names = rawNames.map(simple).filter(Boolean);
+    const tokens = rawNames.flatMap((n) => String(n).toLowerCase().split(/[.\-_\s]+/)).map(simple).filter((t) => t.length >= 2);
+    if (names.includes(key) || tokens.includes(key)) return 4;
+    if (names.some((n) => n.startsWith(key) || key.startsWith(n))) return 3;
+    if (key.length >= 3 && names.some((n) => n.includes(key) || key.includes(n))) return 2;
+    const phonetic = Math.max(
+      ...rawNames.map((n) => bilingual.bilingualMatchScore(normalizedWanted, n)),
+      ...tokens.map((t) => bilingual.bilingualMatchScore(normalizedWanted, t))
+    );
+    if (phonetic >= 0.82) return 1 + phonetic;
     return 0;
   };
 

@@ -100,7 +100,7 @@ async function generateTasksMd({ text }) {
       return { ok: false, error: 'Falta GEMINI_API_KEY en .env' };
     }
 
-    const candidateModels = ['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', gemini.getModel()];
+    const candidateModels = [...new Set([gemini.getModel(), 'gemini-flash-lite-latest'])];
     let lastError = null;
 
     for (const model of candidateModels) {
@@ -110,8 +110,8 @@ async function generateTasksMd({ text }) {
         contents: [{ role: 'user', parts: [{ text: reqText }] }],
         generationConfig: {
           temperature: 0.3,
-          maxOutputTokens: 1024,
-          thinkingConfig: { thinkingBudget: 0 },
+          maxOutputTokens: 2048,
+          thinkingConfig: gemini.buildThinkingConfig(model),
         },
       };
 
@@ -123,17 +123,20 @@ async function generateTasksMd({ text }) {
         });
 
         if (res.status === 400) {
-          delete payload.generationConfig.thinkingConfig;
-          res = await fetch(url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
+          const errorBody = await res.clone().text().catch(() => '');
+          if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget') || errorBody.includes('thinkingLevel')) {
+            delete payload.generationConfig.thinkingConfig;
+            res = await fetch(url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+          }
         }
 
         if (res.ok) {
           const json = await res.json();
-          markdownContent = json.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          markdownContent = gemini.extractResponseText(json);
           if (markdownContent.trim()) break;
         } else {
           lastError = `${res.status} ${await res.text().catch(() => '')}`;

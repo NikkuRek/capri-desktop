@@ -419,6 +419,15 @@
       "command": "brave",
       "args": [],
       "inTerminal": false,
+      "aliases": [
+        "brave",
+        "brave browser",
+        "abre brave",
+        "abrir brave",
+        "open brave",
+        "navegador brave",
+        "breiv"
+      ],
       "description": "Navegador web Brave para CachyOS / Arch Linux"
     },
     "dolphin": {
@@ -427,6 +436,15 @@
       "command": "dolphin",
       "args": [],
       "inTerminal": false,
+      "aliases": [
+        "dolphin",
+        "abre dolphin",
+        "abrir dolphin",
+        "open dolphin",
+        "explorador",
+        "explorador de archivos",
+        "open files"
+      ],
       "description": "Explorador de archivos Dolphin de KDE"
     }
   }

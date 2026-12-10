@@ -301,7 +301,7 @@ Capri cuenta con un sistema híbrido de inteligencia artificial con soporte de *
    - Corre 100% en tu máquina con descarga automática de RAM tras inactividad (`OLLAMA_KEEP_ALIVE=5m` por defecto) para no saturar tu CPU.
 2. **Ollama Cloud Gratuito (`:cloud`)**:
    - Si inicias sesión en tu cuenta de Ollama, Capri detecta automáticamente los modelos gratuitos en la nube de Ollama y, si alguno alcanza límite de uso (`busy`), hace fallback transparente a tu modelo local `llama3.2:1b` sin interrumpir el chat.
-3. **Google Gemini Flash / Pro (Nube)**:
+3. **Google Gemini 4 Hydrogen (Nube)**:
    - Respuestas de alta velocidad, razonamiento y visión multimodal: *"Mira mi pantalla"* captura tu escritorio con `grim` y analiza lo que estás viendo.
 4. **Herramientas del Sistema (*Tool Calling*)**:
    - `recordar_hecho`: Guarda preferencias y datos importantes del usuario en una base de datos SQLite local (`memory.js`) y los recupera por contexto.

@@ -1,7 +1,7 @@
 'use strict';
 
 // Despachador unificado de Inteligencia Artificial para Capri.
-// Soporta Google Gemini Flash (3.5 / 2.5) y Llama 3 (Ollama local).
+// Soporta Google Gemini 4 Hydrogen y Llama 3 (Ollama local).
 
 const gemini = require('./gemini');
 const ollama = require('./ollama');
@@ -255,11 +255,17 @@ function warmOllama() {
   }).catch(() => {});
 }
 
-async function transcribeAudio({ base64 }) {
-  if (!base64) {
+async function transcribeAudio(payload = {}) {
+  if (payload?.samples) {
+    return localStt.transcribeLocal({
+      samples: payload.samples,
+      sampleRate: payload.sampleRate || 16000,
+    });
+  }
+  if (!payload?.base64) {
     throw new Error('No se recibió audio para transcribir.');
   }
-  const audioBuffer = Buffer.from(base64, 'base64');
+  const audioBuffer = Buffer.from(payload.base64, 'base64');
   return localStt.transcribeLocal(audioBuffer);
 }
 

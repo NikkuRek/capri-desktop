@@ -104,22 +104,33 @@ async function sayAboutSnap({ id, persona, prompt }) {
       ],
       generationConfig: {
         temperature: 0.7,
-        maxOutputTokens: 256,
-        thinkingConfig: { thinkingBudget: 0 }
+        maxOutputTokens: 1024,
+        thinkingConfig: ai.gemini.buildThinkingConfig(model)
       }
     };
     try {
-      const res = await fetch(url, {
+      let res = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload)
       });
+      if (res.status === 400) {
+        const errorBody = await res.clone().text().catch(() => '');
+        if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget') || errorBody.includes('thinkingLevel')) {
+          delete payload.generationConfig.thinkingConfig;
+          res = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+        }
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
         return { ok: false, error: err.error?.message || `HTTP ${res.status}`, model };
       }
       const data = await res.json();
-      const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      const text = ai.gemini.extractResponseText(data);
       return { ok: true, text, model };
     } catch (err) {
       return { ok: false, error: err.message, model };
@@ -471,7 +482,7 @@ function rebuildTray() {
       label: t.provider || 'Proveedor de IA',
       submenu: [
         {
-          label: t.providerGemini || 'Google Gemini Flash',
+          label: t.providerGemini || 'Google Gemini 4 Hydrogen',
           type: 'radio',
           checked: (cfg.aiProvider || 'gemini') === 'gemini',
           click: () => updateConfig({ aiProvider: 'gemini' }),
@@ -686,13 +697,14 @@ function registerIpc() {
   ipcMain.handle('chat:status', async () => ai.status(config.load()));
   ipcMain.handle('chat:send', async (_e, { id, messages }) => {
     const cfg = config.load();
+    const provider = ai.resolveProvider(cfg);
     const abort = new AbortController();
     chats.set(id, abort);
     try {
       const sendDelta = (text) => overlay?.webContents.send('chat:delta', { id, text });
       const onToolStatus = (data) => overlay?.webContents.send('tool-status', data);
       const text = await ai.chat(
-        { messages, provider: cfg.aiProvider, model: cfg.ollamaModel, onToolStatus },
+        { messages, provider, model: provider === 'ollama' ? cfg.ollamaModel : undefined, onToolStatus },
         sendDelta,
         abort.signal
       );
@@ -716,9 +728,9 @@ function registerIpc() {
   });
   ipcMain.handle('chat:memory', () => readMemory().history || []);
   ipcMain.on('chat:remember', (_e, history) => Array.isArray(history) && saveMemory({ history }));
-  ipcMain.handle('audio:transcribe', async (_e, { base64, mimeType }) => {
+  ipcMain.handle('audio:transcribe', async (_e, payload) => {
     try {
-      const text = await ai.transcribeAudio({ base64, mimeType });
+      const text = await ai.transcribeAudio(payload || {});
       return { ok: true, text };
     } catch (err) {
       return { ok: false, error: err.message };
@@ -741,7 +753,7 @@ function registerIpc() {
     const isOllamaCloud = cfg.aiProvider === 'ollama' && ai.ollama.isCloud(ollamaModel);
     return {
       local: cfg.aiProvider === 'ollama' && !isOllamaCloud,
-      provider: cfg.aiProvider === 'gemini' ? 'Google Gemini Flash' : (isOllamaCloud ? 'Ollama Cloud' : 'Ollama local'),
+      provider: cfg.aiProvider === 'gemini' ? 'Google Gemini 4 Hydrogen' : (isOllamaCloud ? 'Ollama Cloud' : 'Ollama local'),
       model: cfg.aiProvider === 'gemini' ? ai.gemini.getModel() : ollamaModel,
     };
   });
@@ -821,7 +833,7 @@ function registerIpc() {
   ipcMain.handle('apps:list', () => apps.list());
   ipcMain.handle('apps:find', (_e, wanted) => apps.find(wanted));
   ipcMain.handle('apps:close', (_e, { name, force }) => apps.close(name, { force }));
-  ipcMain.handle('apps:findLaunch', async (_e, text) => launcher.find(String(text || '')));
+  ipcMain.handle('apps:findLaunch', async (_e, text, opts) => launcher.find(String(text || ''), opts || {}));
   ipcMain.handle('apps:launch', async (_e, item) => launcher.launch(item));
   ipcMain.handle('apps:site', async (_e, req) => {
     const url = typeof req === 'string' ? req : req?.url;

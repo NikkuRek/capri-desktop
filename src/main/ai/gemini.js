@@ -1,6 +1,6 @@
 'use strict';
 
-// Cliente para Google Gemini Flash API.
+// Cliente para Google Gemini API (por defecto Gemini 4 Hydrogen).
 // Conexión directa mediante REST API oficial de Google AI Studio con soporte streaming (SSE).
 // Utiliza la API Key provista en el archivo .env.
 
@@ -13,7 +13,26 @@ function getApiKey() {
 }
 
 function getModel() {
-  return process.env.GEMINI_MODEL || 'gemini-3.5-flash';
+  return process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
+}
+
+function buildThinkingConfig(model = getModel()) {
+  if (/^gemini-4\b/i.test(String(model || ''))) {
+    return { thinkingLevel: 'low' };
+  }
+  return { thinkingBudget: 0 };
+}
+
+function extractResponseText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  let text = '';
+  for (const part of parts) {
+    if (!part || part.thought === true) continue;
+    if (typeof part.text === 'string' && part.text.length > 0) {
+      text += part.text;
+    }
+  }
+  return text;
 }
 
 async function failure(res) {
@@ -83,7 +102,7 @@ function toGeminiTools(tools = []) {
 
 // Transforma el historial de mensajes [ { role: 'user'|'assistant'|'system', content } ]
 // al formato de Gemini Contents y SystemInstruction
-function formatGeminiPayload(messages, { disableThinking = true, tools = [] } = {}) {
+function formatGeminiPayload(messages, { disableThinking = true, tools = [], model = getModel() } = {}) {
   let systemText = '';
   const contents = [];
 
@@ -113,11 +132,10 @@ function formatGeminiPayload(messages, { disableThinking = true, tools = [] } = 
     maxOutputTokens: 2048,
   };
 
-  // Desactivar el thinking interno para modelos como Gemini 2.5/3.5 Flash en chat conversacional rápido
+  // Minimizar el thinking interno en chat conversacional rápido:
+  // Gemini 4 usa thinkingLevel: 'low'; Gemini 2.5/3 usa thinkingBudget: 0
   if (disableThinking) {
-    generationConfig.thinkingConfig = {
-      thinkingBudget: 0,
-    };
+    generationConfig.thinkingConfig = buildThinkingConfig(model);
   }
 
   const payload = {
@@ -154,7 +172,7 @@ async function chat({ messages, model: modelOverride, tools = [], onToolCall }, 
   let fullText = '';
 
   for (let turn = 0; turn <= MAX_TOOL_TURNS; turn++) {
-    let payload = formatGeminiPayload(conversation, { disableThinking: true, tools });
+    let payload = formatGeminiPayload(conversation, { disableThinking: true, tools, model });
     let res = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -165,8 +183,8 @@ async function chat({ messages, model: modelOverride, tools = [], onToolCall }, 
     // Si el modelo rechaza thinkingConfig (400), reintentamos sin thinkingConfig
     if (res.status === 400) {
       const errorBody = await res.clone().text().catch(() => '');
-      if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget')) {
-        payload = formatGeminiPayload(conversation, { disableThinking: false, tools });
+      if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget') || errorBody.includes('thinkingLevel')) {
+        payload = formatGeminiPayload(conversation, { disableThinking: false, tools, model });
         res = await fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -201,6 +219,8 @@ async function chat({ messages, model: modelOverride, tools = [], onToolCall }, 
             if (part.functionCall) {
               modelParts.push(part);
               functionCalls.push(part.functionCall);
+            } else if (part.thought) {
+              modelParts.push(part);
             } else if (typeof part.text === 'string' && part.text.length > 0) {
               modelParts.push(part);
               turnText += part.text;
@@ -208,6 +228,8 @@ async function chat({ messages, model: modelOverride, tools = [], onToolCall }, 
               if (typeof onDelta === 'function') {
                 onDelta(part.text);
               }
+            } else if (part.thoughtSignature) {
+              modelParts.push(part);
             }
           }
         }
@@ -284,7 +306,7 @@ async function transcribeAudio({ base64, mimeType = 'audio/webm' }) {
   const cleanMime = mimeType.split(';')[0].trim() || 'audio/webm';
   const prompt = 'Transcribe fielmente lo que dice la persona en este audio (en español; puede incluir el nombre "Capri" o términos técnicos en inglés). Devuelve EXCLUSIVAMENTE el texto hablado, sin comillas ni explicaciones. Si no hay voz humana clara o solo hay silencio/ruido, responde exactamente "[SILENCIO]".';
 
-  const candidateModels = [...new Set(['gemini-flash-lite-latest', 'gemini-3.5-flash-lite', getModel()])];
+  const candidateModels = [...new Set([getModel(), 'gemini-flash-lite-latest'])];
   let lastError = null;
 
   for (const model of candidateModels) {
@@ -308,8 +330,8 @@ async function transcribeAudio({ base64, mimeType = 'audio/webm' }) {
           }],
           generationConfig: {
             temperature: 0.0,
-            maxOutputTokens: 256,
-            ...(withThinking ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+            maxOutputTokens: 512,
+            ...(withThinking ? { thinkingConfig: buildThinkingConfig(model) } : {}),
           },
         }),
       });
@@ -317,19 +339,14 @@ async function transcribeAudio({ base64, mimeType = 'audio/webm' }) {
       let res = await makeReq(true);
       if (res.status === 400) {
         const errorBody = await res.clone().text().catch(() => '');
-        if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget')) {
+        if (errorBody.includes('thinkingConfig') || errorBody.includes('thinkingBudget') || errorBody.includes('thinkingLevel')) {
           res = await makeReq(false);
         }
       }
 
       if (res.ok) {
         const data = await res.json();
-        const parts = data.candidates?.[0]?.content?.parts || [];
-        let transcript = '';
-        for (const part of parts) {
-          if (part.text) transcript += part.text;
-        }
-        transcript = transcript.trim();
+        const transcript = extractResponseText(data).trim();
         if (!transcript || transcript.includes('[SILENCIO]')) {
           return '';
         }
@@ -348,6 +365,8 @@ async function transcribeAudio({ base64, mimeType = 'audio/webm' }) {
 module.exports = {
   getApiKey,
   getModel,
+  buildThinkingConfig,
+  extractResponseText,
   checkStatus,
   chat,
   transcribeAudio,

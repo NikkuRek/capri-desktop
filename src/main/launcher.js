@@ -8,6 +8,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawn, execSync } = require('node:child_process');
 const commandsConfig = require('./commands');
+const bilingual = require('./bilingual');
 
 const DESKTOP_DIRS = [
   '/usr/share/applications',
@@ -34,10 +35,14 @@ const ALIASES = {
   'google chrome': { name: 'Google Chrome', command: 'flatpak run --command=/app/bin/chrome com.google.Chrome' },
   brave: { name: 'Brave Browser', command: 'brave' },
   'brave browser': { name: 'Brave Browser', command: 'brave' },
-  'Navegador': { name: 'Brave Browser', command: 'brave' },
+  navegador: { name: 'Brave Browser', command: 'brave' },
+  browser: { name: 'Brave Browser', command: 'brave' },
+  'web browser': { name: 'Brave Browser', command: 'brave' },
   dolphin: { name: 'Dolphin', command: 'dolphin' },
   explorador: { name: 'Dolphin', command: 'dolphin' },
   archivos: { name: 'Dolphin', command: 'dolphin' },
+  files: { name: 'Dolphin', command: 'dolphin' },
+  'file manager': { name: 'Dolphin', command: 'dolphin' },
   terminal: { name: 'Kitty', command: 'kitty' },
   consola: { name: 'Kitty', command: 'kitty' },
   kitty: { name: 'Kitty', command: 'kitty' },
@@ -104,6 +109,8 @@ function parseDesktopFile(filePath) {
       exec: cleanExec(exec),
       terminal,
       path: filePath,
+      normName: normalize(name),
+      normId: normalize(path.basename(filePath, '.desktop')),
     };
   } catch {
     return null;
@@ -357,7 +364,7 @@ function findExecutableInPath(bin) {
 }
 
 async function findStatic(rawText) {
-  const text = String(rawText || '').trim();
+  const text = bilingual.normalizeBilingualText(rawText);
   if (!text) return null;
 
   // 1. Detectar si se pide explícitamente ejecutar un comando en la terminal
@@ -471,7 +478,7 @@ async function findStatic(rawText) {
 
   // 5. Comprobar aplicaciones instaladas (.desktop)
   const apps = scanApps();
-  const exact = apps.find((a) => normalize(a.name) === key || normalize(a.id) === key);
+  const exact = apps.find((a) => (a.normName || normalize(a.name)) === key || (a.normId || normalize(a.id)) === key);
   if (exact) {
     return {
       id: exact.id,
@@ -484,8 +491,8 @@ async function findStatic(rawText) {
 
   // Búsqueda por inclusión de palabras
   const candidate = apps.find((a) => {
-    const n = normalize(a.name);
-    const id = normalize(a.id);
+    const n = a.normName || normalize(a.name);
+    const id = a.normId || normalize(a.id);
     return n.includes(key) || id.includes(key) || key.includes(n);
   });
   if (candidate) {
@@ -496,6 +503,89 @@ async function findStatic(rawText) {
       inTerminal: candidate.terminal,
       kind: 'app',
     };
+  }
+
+  // 5.5. Coincidencia fonética bilingüe (ej. "breiv" -> "brave", "dolfin" -> "dolphin")
+  const phoneticCandidates = [];
+  for (const [aliasKey, a] of Object.entries(ALIASES)) {
+    const score = Math.max(
+      bilingual.bilingualMatchScore(key, aliasKey),
+      bilingual.bilingualMatchScore(key, a.name)
+    );
+    if (score >= 0.82) {
+      phoneticCandidates.push({
+        score,
+        item: {
+          id: `alias-${aliasKey}`,
+          name: a.name,
+          command: a.command,
+          inTerminal: Boolean(a.inTerminal),
+          kind: 'app',
+        },
+      });
+    }
+  }
+  for (const cmd of Object.values(customMap)) {
+    const targets = [cmd.id, cmd.label, ...(Array.isArray(cmd.aliases) ? cmd.aliases : [])];
+    let bestScore = 0;
+    for (const target of targets) {
+      const s = Math.max(
+        bilingual.bilingualMatchScore(key, target),
+        bilingual.bilingualMatchScore(rawKey, target)
+      );
+      if (s > bestScore) bestScore = s;
+    }
+    if (bestScore >= 0.82) {
+      phoneticCandidates.push({
+        score: bestScore,
+        item: {
+          id: cmd.id,
+          name: cmd.label,
+          command: cmd.command,
+          args: cmd.args || [],
+          inTerminal: Boolean(cmd.inTerminal),
+          kind: 'command',
+        },
+      });
+    }
+  }
+  for (const p of scanDevProjects()) {
+    const score = bilingual.bilingualMatchScore(key, p.name);
+    if (score >= 0.84) {
+      phoneticCandidates.push({
+        score,
+        item: {
+          id: `proj-${p.name}`,
+          name: `Proyecto ${p.name}`,
+          command: `antigravity-ide "${p.path}"`,
+          inTerminal: false,
+          kind: 'project',
+          projectPath: p.path,
+        },
+      });
+    }
+  }
+  for (const a of apps) {
+    const score = Math.max(
+      bilingual.bilingualMatchScore(key, a.name),
+      bilingual.bilingualMatchScore(key, a.id)
+    );
+    if (score >= 0.82) {
+      phoneticCandidates.push({
+        score,
+        item: {
+          id: a.id,
+          name: a.name,
+          command: a.exec,
+          inTerminal: a.terminal,
+          kind: 'app',
+        },
+      });
+    }
+  }
+  if (phoneticCandidates.length) {
+    phoneticCandidates.sort((a, b) => b.score - a.score);
+    return phoneticCandidates[0].item;
   }
 
   // 6. Comprobar si es un binario disponible en PATH (solo si no contiene lenguaje natural de petición)
@@ -517,9 +607,13 @@ async function findStatic(rawText) {
   return null;
 }
 
-async function find(rawText) {
-  const text = String(rawText || '').trim();
+async function find(rawText, opts = {}) {
+  const text = bilingual.normalizeBilingualText(rawText);
   if (!text) return null;
+
+  if (opts?.localOnly === true) {
+    return findStatic(text);
+  }
 
   // 0. Si usa disparador explícito "Ejecuta: ..." / "Corre: ..."
   const explicitAiMatch = text.match(/^(?:ejecuta|corre|exec|run|comando|terminal)\s*:\s*(.+)/i);

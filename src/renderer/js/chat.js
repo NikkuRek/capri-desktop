@@ -9,6 +9,7 @@ import { pick, fmt } from './util.js';
 import { ASSISTANT_NAMES } from './lines.js';
 import { parseReminder, parseWhen, clock } from './reminders.js';
 import { VoiceRecognition } from './voice-recognition.js';
+import { normalizeSpanglishCommand } from './voice-bilingual.js';
 
 const REMEMBER = 20; // messages she has in mind when answering
 const KEEP = 60;     // messages she remembers across restarts (memory.json)
@@ -32,14 +33,14 @@ const MEDIA_ASK = [
   ['next', /\b(siguiente|próxima|proxima|salta|saltar|next|skip)\b/i],
   ['previous', /\b(anterior|previa|atrás|previous)\b/i],
   ['play', /\b(reanuda|reanudar|continúa|continuar|resume|pon la música)\b/i],
-  ['volup', /sube (?:el )?volumen|más fuerte|sube la música/i],
-  ['voldown', /baja (?:el )?volumen|más bajo|baja la música/i],
+  ['volup', /sube (?:el )?volumen|más fuerte|sube la música|volume up|louder/i],
+  ['voldown', /baja (?:el )?volumen|más bajo|baja la música|volume down|quieter/i],
   ['mute', /\b(silencio|silencia|silenciar|mute|mutea)\b/i],
 ];
-const MUSIC_WORD = /m[úu]sica|canci[óo]n|canciones|tema|pista|spotify/i;
-const SPOTIFY_ASK = /(?:pon|poner|toca|tocar|reproduce|reproducir|escucha|escuchar|play)\s+(?:me\s+)?(.+?)\s+en\s+spotify/i;
+const MUSIC_WORD = /m[úu]sica|music|canci[óo]n|canciones|song|tema|pista|spotify/i;
+const SPOTIFY_ASK = /(?:pon|poner|toca|tocar|reproduce|reproducir|escucha|escuchar|play)\s+(?:me\s+)?(.+?)\s+(?:en|on|in)\s+spotify/i;
 const MEDIA_ACTIONS = new Set(MEDIA_ASK.map(([action]) => action));
-const YOUTUBE_ASK = /(?:pon|poner|toca|tocar|reproduce|reproducir|escucha|escuchar|play)(?:me)?\s+(.+?)\s+en\s+youtube/i;
+const YOUTUBE_ASK = /(?:pon|poner|toca|tocar|reproduce|reproducir|escucha|escuchar|play)(?:me)?\s+(.+?)\s+(?:en|on|in)\s+youtube/i;
 const PLAY_ASK = /^(?:capri,?\s+)?(?:pon|poner|toca|tocar|reproduce|reproducir|play)(?:me)?\s+(.{2,100})$/iu;
 const GAME_ASK = /^(?:capri,?\s+)?(?:juega|jugar|quiero jugar)\s+(?:a\s+)?/i;
 const songOf = (s) => s
@@ -80,7 +81,7 @@ const INFO_ASK = [
   ['heavy', /lento|pesado|consum(?:e|iendo)|procesos?|qu[eé]\s+consume|por\s+qu[eé]\s+(?:va|est[aá])\s+lento|diagn[oó]stico/i],
 ];
 const QUESTION = /\?|cu[aá]nt[oa]s?|\bqu[eé]\b|\bcu[aá]l\b/i;
-const VOLUME_ASK = /(?:volumen|sonido)\D{0,14}?(\d{1,3})\s*(?:%|por ?ciento)?/i;
+const VOLUME_ASK = /(?:volumen|volume|sonido|sound)\D{0,14}?(\d{1,3})\s*(?:%|por ?ciento)?/i;
 const MUTE_ASK = /\b(silencio|silencia|silenciar|mute|mutea)\b|quita el sonido/i;
 const UNMUTE_ASK = /quita el silencio|activa el sonido|vuelve el sonido|desmutea|unmute/i;
 const TIMER_ASK = /temporizador|cron[oó]metro|timer/i;
@@ -92,8 +93,8 @@ const SIDE = [
   ['left', /\s*(?:a la )?izquierda\b/i],
   ['right', /\s*(?:a la )?derecha\b/i],
 ];
-const DARK_ASK = /modo oscuro|tema oscuro/i;
-const LIGHT_ASK = /modo claro|tema claro/i;
+const DARK_ASK = /modo oscuro|tema oscuro|dark\s+(?:mode|theme)/i;
+const LIGHT_ASK = /modo claro|tema claro|light\s+(?:mode|theme)/i;
 const PC_WORD = /(?<![\p{L}])(?:pc|ordenador|computador|computadora|compu|equipo)(?![\p{L}])/iu;
 const POWER_ASK = [
   ['cancel', /cancela (?:el )?(?:apagado|reinicio)/i],
@@ -338,8 +339,8 @@ export class Chat {
     this.voiceRec.startContinuous({
       lang: 'es-ES',
       onWakeWordDetected: this.voiceRec.onWakeWordDetected,
-      onWakeWord: async ({ fullText, command, isPrompt }) => {
-        await this.handleWakeWord({ fullText, command, isPrompt });
+      onWakeWord: async ({ fullText, command, isPrompt, implicitWake = false }) => {
+        await this.handleWakeWord({ fullText, command, isPrompt, implicitWake });
       },
       onSpeechStateChange: (speaking) => {
         if (this.open) {
@@ -398,19 +399,17 @@ export class Chat {
     });
   }
 
-  async handleWakeWord({ fullText, command, isPrompt }) {
-    console.log('[capri:chat] Wake word Capri detectada:', { fullText, command, isPrompt });
-
-    // Si Capri estaba guardada/escondida, sacarla a la pantalla
-    if (this.capri.stowed) {
-      this.host.setConfig({ visible: true });
-      await this.capri.unstow();
-    }
-    this.capri.wake();
-    this.capri.pulse();
+  async handleWakeWord({ fullText, command, isPrompt, implicitWake = false }) {
+    console.log('[capri:chat] Wake word Capri detectada:', { fullText, command, isPrompt, implicitWake });
 
     if (isPrompt) {
-      // Dijo únicamente "Capri": abrir panel si estaba cerrado y esperar orden hablada
+      // Dijo únicamente "Capri": sacar a Capri si estaba escondida, abrir panel y esperar orden hablada
+      if (this.capri.stowed) {
+        this.host.setConfig({ visible: true });
+        await this.capri.unstow();
+      }
+      this.capri.wake();
+      this.capri.pulse();
       if (!this.open) {
         await this.start();
         this.capri.setMode('alert');
@@ -427,24 +426,99 @@ export class Chat {
       return;
     }
 
-    if (command) {
-      // Dijo "Capri <orden>" o completó la orden hablada
-      if (!this.open) {
-        await this.start();
-      }
-      this.panel.setMicListening(false);
-      this.panel.setQuote('');
-      this.capri.setMode('idle');
-      if (this.panel.chatInput) {
-        this.panel.chatInput.placeholder = this.t.placeholder;
-        this.panel.chatInput.value = '';
-      }
-      setTimeout(() => {
-        if (this.open && !this.turn) {
-          this.send(command, { fromVoice: true });
-        }
-      }, 150);
+    if (!command) return;
+
+    const normalizedCmd = normalizeSpanglishCommand(command);
+    const asked = this.agent ? null : this.asked(normalizedCmd);
+
+    if (implicitWake) {
+      if (!asked) return;
+      asked.localOnly = true;
     }
+
+    // Ejecución instantánea en segundo plano sin abrir chat ni bloquear con chatStatus() ni robar foco
+    if (!this.open && asked) {
+      const DIRECT_LOCAL_KINDS = new Set(['open', 'pc', 'media', 'shot', 'youtube', 'music', 'play', 'web', 'remind', 'name', 'memo']);
+      if (DIRECT_LOCAL_KINDS.has(asked.kind)) {
+        const done = await this.doNow(asked).catch(() => null);
+        if (implicitWake && !done) return;
+        if (done && done.line && !done.confirm && !done.offer && !done.files && !done.fileResult) {
+          if (this.capri.stowed) {
+            this.host.setConfig({ visible: true });
+            await this.capri.unstow();
+          }
+          this.capri.wake();
+          this.capri.pulse();
+          this.voice?.play('done');
+          this.panel.setMicListening(false);
+          this.capri.setMode('idle');
+          this.panel.say({
+            kind: 'done',
+            face: done.face || 'laugh',
+            quote: normalizedCmd,
+            line: done.line,
+            hold: 5000,
+          });
+          this.listApps();
+          return;
+        }
+      } else if (asked.kind === 'close' && implicitWake) {
+        const app = await this.host.findApp(asked.name).catch(() => null);
+        if (!app) return;
+      }
+    }
+
+    if (implicitWake) {
+      if (!this.open) return;
+      if (asked.kind === 'open') {
+        const hasTarget = namedSite(asked.text) || await this.host.findLaunch(asked.text, { localOnly: true }).catch(() => null);
+        if (!hasTarget) return;
+      } else if (asked.kind === 'close') {
+        const app = await this.host.findApp(asked.name).catch(() => null);
+        if (!app) return;
+      }
+    }
+
+    // Si el comando con "Capri" requiere chat/confirmación o el panel ya está abierto
+    if (this.capri.stowed) {
+      this.host.setConfig({ visible: true });
+      await this.capri.unstow();
+    }
+    this.capri.wake();
+    this.capri.pulse();
+
+    if (!this.open) {
+      await this.start();
+    }
+    // Fast-path offline para care/confirmaciones si no hay IA/Ollama disponible y el panel siguió cerrado
+    if (!this.open) {
+      const LOCAL_KINDS = new Set(['open', 'pc', 'media', 'shot', 'youtube', 'music', 'play', 'web', 'remind', 'name', 'memo', 'care']);
+      if (asked && LOCAL_KINDS.has(asked.kind)) {
+        const done = asked.kind === 'care'
+          ? await this.care?.now(asked).catch(() => null)
+          : await this.doNow(asked).catch(() => null);
+        if (done?.line) {
+          this.panel.setMicListening(false);
+          this.capri.setMode('idle');
+          this.panel.say({ kind: 'done', face: done.face || 'laugh', line: done.line, hold: 5000 });
+          return;
+        }
+      }
+      return;
+    }
+
+    this.panel.setMicListening(false);
+    this.panel.setQuote('');
+    this.capri.setMode('idle');
+    if (this.panel.chatInput) {
+      this.panel.chatInput.placeholder = this.t.placeholder;
+      this.panel.chatInput.value = '';
+    }
+    setTimeout(() => {
+      if (this.open && !this.turn) {
+        this.send(normalizedCmd, { fromVoice: true });
+      }
+    }, 150);
   }
 
   async toggleVoiceCommand() {
@@ -465,7 +539,7 @@ export class Chat {
 
     // Si estaba esperando orden directa tras pulsar, detener la espera
     if (this.voiceRec.waitingForFollowup) {
-      this.voiceRec.waitingForFollowup = false;
+      this.voiceRec.clearFollowupState();
       this.panel.setMicListening(false);
       if (this.panel.chatInput) {
         this.panel.chatInput.placeholder = this.t.placeholder;
@@ -487,7 +561,7 @@ export class Chat {
     if (!this.open) return;
     // La escucha continua se mantiene activa para responder a "Capri", solo cancelamos follow-up
     if (this.voiceRec?.waitingForFollowup) {
-      this.voiceRec.waitingForFollowup = false;
+      this.voiceRec.clearFollowupState();
     }
     this.open = false;
     if (this.turn) this.host.chatStop(this.turn);
@@ -499,7 +573,7 @@ export class Chat {
 
   keepListeningAfterVoice() {
     if (!this.open || !this.voiceRec) return;
-    this.voiceRec.triggerDirectListen(12000);
+    this.voiceRec.triggerDirectListen(6500, { auto: true });
     this.panel.setMicListening(true);
     if (this.panel.chatInput) {
       this.panel.chatInput.placeholder = 'Te escucho, dime la siguiente orden...';
@@ -508,21 +582,23 @@ export class Chat {
 
   async send(text, { fromVoice = false } = {}) {
     if (this.turn || !this.open) return;
+    const normText = normalizeSpanglishCommand(text);
+    const displayText = fromVoice ? (normText || text) : text;
     if (this.panel.chatInput) {
       this.panel.chatInput.value = '';
     }
     const id = Date.now();
     this.turn = id;
     this.answer = '';
-    this.history.push({ role: 'user', content: text });
+    this.history.push({ role: 'user', content: displayText });
     this.panel.setChatBusy(true);
     this.panel.setActions([]); // a close button she offered before goes with a new message
-    this.panel.chatTurn({ quote: text, face: 'aside' });
+    this.panel.chatTurn({ quote: displayText, face: 'aside' });
     this.capri.pulse();
     this.onMessage?.();
     // what you asked for plainly happens right away (the music, the volume, an app you named): her
     // line about it comes under her answer (Claude Code, answering her chat, does things its own way)
-    const asked = this.agent ? null : this.asked(text);
+    const asked = this.agent ? null : this.asked(normText);
     if (asked?.kind === 'look') return this.sendLook(text, id);
     if (asked?.kind === 'care') return this.sendCare(asked, id, { fromVoice });
     const early = asked && asked.kind !== 'close' ? this.doNow(asked) : null;
@@ -576,7 +652,7 @@ export class Chat {
     clearTimeout(slow);
     if (this.turn !== id) {
       // closed meanwhile: your message goes too, or the next answer would answer it as well
-      if (this.history.at(-1)?.content === text) this.history.pop();
+      if (this.history.at(-1)?.content === displayText) this.history.pop();
       return;
     }
     this.turn = 0;
@@ -594,7 +670,7 @@ export class Chat {
     this.panel.stream(answer, { done: true });
     this.panel.setFace(mood(answer));
     this.panel.setChatBusy(false);
-    if (!this.agent) this.after(res.text, answer, asked, early, text);
+    if (!this.agent) this.after(res.text, answer, asked, early, normText);
     this.listApps(); // fresh for the next message
     if (fromVoice) this.keepListeningAfterVoice();
   }
@@ -691,7 +767,8 @@ export class Chat {
 
   // What you asked plainly, read off your message (a small model doesn't always write its tag right):
   // { kind: 'media', action } | { kind: 'music', song } | { kind: 'close', name } | { kind: 'open', text }
-  asked(text) {
+  asked(rawText) {
+    const text = normalizeSpanglishCommand(rawText);
     const count = text.trim().split(/\s+/).length;
     if (this.reminders) {
       const remind = parseReminder(text);
@@ -1002,7 +1079,7 @@ export class Chat {
       const bLabel = targetBrowser === 'chrome' ? ' en Chrome' : targetBrowser === 'brave' ? ' en Brave' : '';
       return res ? { line: fmt(t.siteOpened, { site: site.name + bLabel }), face: 'laugh' } : null;
     }
-    const item = await this.host.findLaunch(asked.text);
+    const item = await this.host.findLaunch(asked.text, { localOnly: Boolean(asked.localOnly) });
     if (!item) return null; // nothing by that name here: her tag may still say what you meant
     return this.openNow(item);
   }
@@ -1177,16 +1254,37 @@ export class Chat {
   }
 
   // "close am music pls": an app that's open, named in a message asking to close something.
-  askedToClose(text) {
+  askedToClose(rawText) {
+    const text = normalizeSpanglishCommand(rawText);
     if (!CLOSE_ASK.test(text)) return null;
     const said = simple(text);
     let best = null;
     for (const app of this.apps) {
-      for (const name of [simple(app.name), simple(app.label)]) {
-        if (name.length >= 3 && said.includes(name) && (!best || name.length > best.length)) best = { app, length: name.length };
+      const candidates = [
+        app.name,
+        app.label,
+        ...String(app.name || '').split(/[.\-_\s]+/),
+      ].map(simple).filter((n) => n.length >= 3);
+      for (const name of candidates) {
+        if (said.includes(name) && (!best || name.length > best.length)) {
+          best = { app, length: name.length };
+        }
       }
     }
-    return best?.app.name || null;
+    if (best) return best.app.name;
+
+    // Fallback para orden directa corta ("cierra brave", "close discord") aunque this.apps esté desactualizada
+    const words = text.trim().split(/\s+/);
+    if (words.length <= 5) {
+      const target = text
+        .replace(/^(?:capri,?\s+)?(?:por\s+favor\s+)?/i, '')
+        .replace(/^(?:cierra|cerrar|termina|mata|salir|close|quit|kill)\s+/i, '')
+        .replace(/^(?:la|el|los|las|app|aplicaci[oó]n|programa|the)\s+/i, '')
+        .replace(/[.!?¿¡]+$/g, '')
+        .trim();
+      if (target.length >= 2) return target;
+    }
+    return null;
   }
 
   // She was asked to close an app: a button with its name, and nothing happens until you click it.

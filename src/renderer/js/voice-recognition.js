@@ -1,56 +1,9 @@
 // Reconocimiento de voz y comandos hablados para Capri.
-// Soporta modo de escucha continua (Hotword / Wake Word "Capri") como Jarvis o Google Assistant,
-// además de comandos por pulsación directa y transcripción multimodal rápida con Gemini.
+// Optimizado para bajo rendimiento (VAD en AudioWorklet con cero tráfico en silencio,
+// transferencia directa Float32Array sin WAV/Base64 y cola acotada de 1 slot)
+// y comprensión bilingüe (es/en + Spanglish fonético).
 
-function encodeWav(samples, sampleRate) {
-  const buffer = new ArrayBuffer(44 + samples.length * 2);
-  const view = new DataView(buffer);
-
-  function writeString(offset, string) {
-    for (let i = 0; i < string.length; i++) {
-      view.setUint8(offset + i, string.charCodeAt(i));
-    }
-  }
-
-  writeString(0, 'RIFF');
-  view.setUint32(4, 36 + samples.length * 2, true);
-  writeString(8, 'WAVE');
-  writeString(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true); // 1 = PCM uncompressed
-  view.setUint16(22, 1, true); // 1 canal (mono)
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // Byte rate
-  view.setUint16(32, 2, true); // Block align
-  view.setUint16(34, 16, true); // 16 bits por muestra
-  writeString(36, 'data');
-  view.setUint32(40, samples.length * 2, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++, offset += 2) {
-    const s = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
-  }
-
-  return new Blob([buffer], { type: 'audio/wav' });
-}
-
-function blobToBase64(blob) {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const dataUrl = reader.result;
-      const base64 = typeof dataUrl === 'string' ? dataUrl.split(',')[1] : null;
-      resolve(base64);
-    };
-    reader.onerror = () => resolve(null);
-    reader.readAsDataURL(blob);
-  });
-}
-
-// Regex para detectar "Capri" al inicio o en la frase
-const WAKE_WORD_RE = /^(?:(?:oye|hey|ok|hola|eh|ey)\s+)?(?:capri|capry|cabri|kapri|capre|catri|capi|cafri|caprito|cabril|cábril|capril|caprino|caprina)\b[,:\s-]*(.*)/i;
-const EMBEDDED_CAPRI_RE = /\b(?:capri|capry|cabri|kapri|capre|catri|capi|cafri|caprito|cabril|cábril|capril|caprino|caprina)\b[,:\s-]*(.*)/i;
+import { extractWakeWord, normalizeSpanglishCommand, isNoiseFiller, isDirectBackgroundCommand } from './voice-bilingual.js';
 
 export class VoiceRecognition {
   constructor(host) {
@@ -59,12 +12,14 @@ export class VoiceRecognition {
     this.alwaysOn = false;
     this.isPaused = false;
     this.waitingForFollowup = false;
+    this.followupKind = null; // null | 'wake' | 'manual' | 'auto'
     this.followupTimer = null;
 
     this.recognition = null;
     this.audioStream = null;
     this.audioContext = null;
     this.processor = null;
+    this.isWorkletNode = false;
     this.keepAliveTimer = null;
     this._boundResume = null;
 
@@ -72,6 +27,7 @@ export class VoiceRecognition {
     this.isSpeaking = false;
     this.silenceTicks = 0;
     this.isTranscribing = false;
+    this.pendingUtterance = null; // Cola acotada de 1 slot para no perder la siguiente orden
 
     this.callbacks = null;
     this.onWakeWordDetected = null;
@@ -83,6 +39,13 @@ export class VoiceRecognition {
       (typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition)) ||
       (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia)
     );
+  }
+
+  syncWorkletConfig(patch = {}) {
+    if (!this.isWorkletNode || !this.processor?.port) return;
+    try {
+      this.processor.port.postMessage({ type: 'config', ...patch });
+    } catch {}
   }
 
   // Inicia el modo de escucha continua tipo Jarvis (Wake Word "Capri")
@@ -104,21 +67,31 @@ export class VoiceRecognition {
       lang,
     };
 
-    if (this.active) return;
+    if (this.active) {
+      this.syncWorkletConfig({ paused: false, directListen: Boolean(this.waitingForFollowup) });
+      await this.ensureAudioRunning();
+      return;
+    }
     await this.initStream();
   }
 
   pauseContinuous() {
     this.isPaused = true;
-    this.waitingForFollowup = false;
-    this.clearFollowupTimer();
+    this.clearFollowupState();
+    this.syncWorkletConfig({ paused: true, directListen: false });
+    if (this.audioContext && this.audioContext.state === 'running') {
+      this.audioContext.suspend().catch(() => {});
+    }
     this.callbacks?.onSpeechStateChange?.(false);
   }
 
   resumeContinuous() {
     this.isPaused = false;
+    this.syncWorkletConfig({ paused: false, directListen: Boolean(this.waitingForFollowup) });
     if (!this.active) {
       this.initStream();
+    } else {
+      this.ensureAudioRunning();
     }
   }
 
@@ -135,15 +108,35 @@ export class VoiceRecognition {
     return false;
   }
 
-  // Pone a Capri a escuchar directamente la orden sin necesidad de decir "Capri" primero
-  triggerDirectListen(timeoutMs = 8000) {
-    this.ensureAudioRunning();
-    this.waitingForFollowup = true;
+  setFollowupState(active, timeoutMs = 8000, kind = 'manual') {
+    this.waitingForFollowup = Boolean(active);
+    this.followupKind = active ? kind : null;
+    this.syncWorkletConfig({ directListen: this.waitingForFollowup });
     this.clearFollowupTimer();
-    this.followupTimer = setTimeout(() => {
-      this.waitingForFollowup = false;
-      this.callbacks?.onFollowupTimeout?.();
-    }, timeoutMs);
+
+    if (active) {
+      this.followupTimer = setTimeout(() => {
+        this.waitingForFollowup = false;
+        this.followupKind = null;
+        this.syncWorkletConfig({ directListen: false });
+        this.callbacks?.onFollowupTimeout?.();
+      }, timeoutMs);
+    }
+  }
+
+  clearFollowupState() {
+    this.waitingForFollowup = false;
+    this.followupKind = null;
+    this.clearFollowupTimer();
+    this.syncWorkletConfig({ directListen: false });
+  }
+
+  // Pone a Capri a escuchar directamente la orden sin necesidad de decir "Capri" primero
+  triggerDirectListen(timeoutMs = 8000, { auto = false } = {}) {
+    this.isPaused = false;
+    this.syncWorkletConfig({ paused: false, directListen: true });
+    this.ensureAudioRunning();
+    this.setFollowupState(true, timeoutMs, auto ? 'auto' : 'manual');
   }
 
   clearFollowupTimer() {
@@ -201,7 +194,6 @@ export class VoiceRecognition {
             try { rec.abort(); } catch {}
             this.recognition = null;
             await this.startAudioFallback();
-            return;
           }
         };
 
@@ -227,7 +219,7 @@ export class VoiceRecognition {
   }
 
   async ensureAudioRunning() {
-    if (!this.audioContext || this.audioContext.state === 'closed') return;
+    if (this.isPaused || !this.audioContext || this.audioContext.state === 'closed') return;
     if (this.audioContext.state === 'suspended') {
       try {
         await this.audioContext.resume();
@@ -238,7 +230,7 @@ export class VoiceRecognition {
   bindAudioResumeListeners() {
     if (this._boundResume || typeof window === 'undefined') return;
     this._boundResume = () => {
-      this.ensureAudioRunning();
+      if (!this.isPaused) this.ensureAudioRunning();
     };
     window.addEventListener('pointerdown', this._boundResume, { passive: true });
     window.addEventListener('keydown', this._boundResume, { passive: true });
@@ -257,6 +249,12 @@ export class VoiceRecognition {
     this.isSpeaking = false;
     this.silenceTicks = 0;
     this.recordedSamples = [];
+    this.pendingUtterance = null;
+    if (this.isWorkletNode && this.processor?.port) {
+      try {
+        this.processor.port.postMessage({ type: 'reset' });
+      } catch {}
+    }
   }
 
   async startAudioFallback() {
@@ -316,81 +314,8 @@ export class VoiceRecognition {
       };
 
       const source = audioCtx.createMediaStreamSource(stream);
-      // Silenciar salida al altavoz manteniendo vivo el grafo de audio
       const silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
-
-      let preRoll = [];
-      const PRE_ROLL_CHUNKS = 2; // ~512ms previos para no cortar el inicio de "Capri"
-      const MAX_SPEECH_CHUNKS = 32; // ~8.2s máximo por frase para evitar bloqueos
-      let warmupChunks = 2; // Ignorar pico inicial de apertura del hardware
-      let noiseFloor = 0.004;
-
-      const handleAudioChunk = (channelData) => {
-        if (!this.active || this.isPaused || this.mode !== 'audio-record') return;
-
-        // Calcular volumen RMS
-        let sum = 0;
-        for (let i = 0; i < channelData.length; i++) {
-          sum += channelData[i] * channelData[i];
-        }
-        const rms = Math.sqrt(sum / channelData.length);
-
-        if (warmupChunks > 0) {
-          warmupChunks--;
-          noiseFloor = Math.min(0.012, noiseFloor * 0.5 + Math.min(rms, 0.015) * 0.5);
-          return;
-        }
-
-        const threshold = Math.max(0.014, noiseFloor * 2.6);
-
-        if (rms > threshold && (!this.isSpeaking || this.recordedSamples.length < MAX_SPEECH_CHUNKS)) {
-          if (!this.isSpeaking) {
-            this.isSpeaking = true;
-            this.recordedSamples = [...preRoll];
-            preRoll = [];
-            this.callbacks?.onSpeechStateChange?.(true);
-            console.warn(`[Capri:VAD] Voz detectada (rms=${rms.toFixed(5)}, thr=${threshold.toFixed(5)})`);
-          }
-          this.silenceTicks = 0;
-          this.recordedSamples.push(new Float32Array(channelData));
-        } else if (this.isSpeaking) {
-          this.silenceTicks++;
-          this.recordedSamples.push(new Float32Array(channelData));
-
-          // ~1024ms de silencio tras hablar (4 ticks a ~256ms) o límite máximo alcanzado
-          if (this.silenceTicks >= 4 || this.recordedSamples.length >= MAX_SPEECH_CHUNKS) {
-            this.isSpeaking = false;
-            this.silenceTicks = 0;
-            this.callbacks?.onSpeechStateChange?.(false);
-
-            const chunks = this.recordedSamples;
-            this.recordedSamples = [];
-
-            // Procesar si supera ~0.5s de audio mínimo (8000 muestras) y tiene pico claro
-            let totalLen = 0;
-            let maxPeak = 0;
-            for (const c of chunks) {
-              totalLen += c.length;
-              for (let i = 0; i < c.length; i += 4) {
-                const v = Math.abs(c[i]);
-                if (v > maxPeak) maxPeak = v;
-              }
-            }
-            console.warn(`[Capri:VAD] Fin de frase (muestras=${totalLen}, peak=${maxPeak.toFixed(5)})`);
-            if (totalLen >= 8000 && maxPeak >= 0.04) {
-              this.processRecordedSpeech(chunks, totalLen, maxPeak);
-            }
-          }
-        } else {
-          // Actualizar piso de ruido ambiental suavemente sin dejar que la voz lo infle
-          if (rms < 0.025) {
-            noiseFloor = Math.min(0.012, noiseFloor * 0.92 + rms * 0.08);
-          }
-          preRoll.push(new Float32Array(channelData));
-          if (preRoll.length > PRE_ROLL_CHUNKS) preRoll.shift();
-        }
-      };
 
       let workletAttached = false;
       if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
@@ -399,44 +324,58 @@ export class VoiceRecognition {
           await audioCtx.audioWorklet.addModule(workletUrl);
           const workletNode = new AudioWorkletNode(audioCtx, 'vad-processor');
           workletNode.port.onmessage = (event) => {
+            const data = event.data;
+            if (!data || typeof data !== 'object') return;
+            if (data.type === 'ready') {
+              this._workletReady = true;
+              console.log('[Capri:VAD] Worklet VAD listo (captura activa @ ' + (data.sampleRate || 16000) + 'Hz).');
+              return;
+            }
             if (!this._firstAudioChunkReceived) {
               this._firstAudioChunkReceived = true;
-              console.log('[Capri:VAD] Datos de audio recibidos con éxito desde el Worklet!');
+              console.log('[Capri:VAD] Worklet VAD listo (modo bajo consumo).');
             }
-            if (event.data instanceof Float32Array) {
-              handleAudioChunk(event.data);
+            if (data.type === 'vad-state') {
+              this.isSpeaking = Boolean(data.speaking);
+              this.callbacks?.onSpeechStateChange?.(this.isSpeaking);
+            } else if (data.type === 'utterance' && data.samples instanceof Float32Array) {
+              this.enqueueUtterance(data.samples, data.sampleRate || audioCtx.sampleRate || 16000);
             }
           };
           this.processor = workletNode;
+          this.isWorkletNode = true;
           source.connect(workletNode);
           workletNode.connect(silentGain);
           silentGain.connect(audioCtx.destination);
+          this.syncWorkletConfig({
+            paused: this.isPaused,
+            directListen: Boolean(this.waitingForFollowup),
+          });
+          setTimeout(() => {
+            if (this.active && !this.isPaused && audioCtx.state !== 'running') {
+              this.ensureAudioRunning();
+            }
+          }, 1500);
           workletAttached = true;
         } catch (workletErr) {
-          console.error('[Capri:VAD] Fallo crítico al cargar vad-processor.js:', workletUrl, workletErr);
+          console.error('[Capri:VAD] Fallo al cargar vad-processor.js:', workletUrl, workletErr);
         }
       }
 
       if (!workletAttached) {
-        // Fallback legado solo si AudioWorklet no está disponible o falló al cargar
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-        this.processor = processor;
-        processor.onaudioprocess = (e) => handleAudioChunk(e.inputBuffer.getChannelData(0));
-        source.connect(processor);
-        processor.connect(silentGain);
-        silentGain.connect(audioCtx.destination);
+        this.attachLegacyScriptProcessor(audioCtx, source, silentGain);
       }
 
-      // Keep-alive ligero para evitar suspensión del AudioContext en segundo plano (Wayland/Windows)
+      // Keep-alive espaciado (10s) y solo cuando no está pausado
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = setInterval(() => {
         if (this.active && !this.isPaused) {
           this.ensureAudioRunning();
         }
-      }, 5000);
+      }, 10000);
 
       this.active = true;
-      console.warn('[capri:voice] Micrófono siempre activo (AudioWorklet VAD adaptativo listo).');
+      console.warn('[capri:voice] Micrófono activo (AudioWorklet VAD optimizado listo).');
     } catch (err) {
       console.error('[capri:voice] Error accediendo al micrófono:', err);
       this.callbacks?.onError?.(err.name || 'permission_denied');
@@ -444,35 +383,107 @@ export class VoiceRecognition {
     }
   }
 
-  async processRecordedSpeech(chunks, totalLength, maxPeak = 0.1) {
+  attachLegacyScriptProcessor(audioCtx, source, silentGain) {
+    this.isWorkletNode = false;
+    let preRoll = [];
+    const PRE_ROLL_CHUNKS = 2;
+    const MAX_SPEECH_CHUNKS = 32;
+    let warmupChunks = 2;
+    let noiseFloor = 0.004;
+
+    const handleAudioChunk = (channelData) => {
+      if (!this.active || this.isPaused || this.mode !== 'audio-record') return;
+
+      let sum = 0;
+      for (let i = 0; i < channelData.length; i++) {
+        sum += channelData[i] * channelData[i];
+      }
+      const rms = Math.sqrt(sum / channelData.length);
+
+      if (warmupChunks > 0) {
+        warmupChunks--;
+        noiseFloor = Math.min(0.012, noiseFloor * 0.5 + Math.min(rms, 0.015) * 0.5);
+        return;
+      }
+
+      const threshold = Math.max(0.014, noiseFloor * 2.6);
+      if (rms > threshold && (!this.isSpeaking || this.recordedSamples.length < MAX_SPEECH_CHUNKS)) {
+        if (!this.isSpeaking) {
+          this.isSpeaking = true;
+          this.recordedSamples = [...preRoll];
+          preRoll = [];
+          this.callbacks?.onSpeechStateChange?.(true);
+        }
+        this.silenceTicks = 0;
+        this.recordedSamples.push(new Float32Array(channelData));
+      } else if (this.isSpeaking) {
+        this.silenceTicks++;
+        this.recordedSamples.push(new Float32Array(channelData));
+        if (this.silenceTicks >= 3 || this.recordedSamples.length >= MAX_SPEECH_CHUNKS) {
+          this.isSpeaking = false;
+          this.silenceTicks = 0;
+          this.callbacks?.onSpeechStateChange?.(false);
+
+          const chunks = this.recordedSamples;
+          this.recordedSamples = [];
+          let totalLen = 0;
+          let maxPeak = 0;
+          for (const c of chunks) {
+            totalLen += c.length;
+            for (let i = 0; i < c.length; i += 4) {
+              const v = Math.abs(c[i]);
+              if (v > maxPeak) maxPeak = v;
+            }
+          }
+          if (totalLen >= 6400 && maxPeak >= 0.035) {
+            const merged = new Float32Array(totalLen);
+            let offset = 0;
+            for (const c of chunks) {
+              merged.set(c, offset);
+              offset += c.length;
+            }
+            if (maxPeak > 0.001 && maxPeak < 0.55) {
+              const gain = Math.min(10, 0.78 / maxPeak);
+              for (let i = 0; i < merged.length; i++) {
+                merged[i] = Math.max(-1, Math.min(1, merged[i] * gain));
+              }
+            }
+            this.enqueueUtterance(merged, audioCtx.sampleRate || 16000);
+          }
+        }
+      } else {
+        if (rms < 0.025) noiseFloor = Math.min(0.012, noiseFloor * 0.92 + rms * 0.08);
+        preRoll.push(new Float32Array(channelData));
+        if (preRoll.length > PRE_ROLL_CHUNKS) preRoll.shift();
+      }
+    };
+
+    const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+    this.processor = processor;
+    processor.onaudioprocess = (e) => handleAudioChunk(e.inputBuffer.getChannelData(0));
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+  }
+
+  enqueueUtterance(samples, sampleRate = 16000) {
+    if (!samples || samples.length === 0) return;
+    if (this.isTranscribing) {
+      // Cola acotada de 1 slot: conserva siempre la última orden sin acumular atrasos
+      this.pendingUtterance = { samples, sampleRate };
+      return;
+    }
+    this.processRecordedSamples(samples, sampleRate);
+  }
+
+  async processRecordedSamples(samples, sampleRate = 16000) {
     if (this.isTranscribing) return;
     this.isTranscribing = true;
     this.callbacks?.onTranscribing?.(true);
 
     try {
-      const merged = new Float32Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        merged.set(chunk, offset);
-        offset += chunk.length;
-      }
-
-      // Normalizar ganancia para micrófonos con volumen bajo (ej. 27% en Linux)
-      if (maxPeak > 0.001 && maxPeak < 0.5) {
-        const gain = Math.min(12, 0.75 / maxPeak);
-        for (let i = 0; i < merged.length; i++) {
-          merged[i] = Math.max(-1, Math.min(1, merged[i] * gain));
-        }
-      }
-
-      const sampleRate = this.audioContext?.sampleRate || 16000;
-      const wavBlob = encodeWav(merged, sampleRate);
-      const base64 = await blobToBase64(wavBlob);
-
-      if (!base64) return;
-
       const res = await this.host
-        .transcribeAudio({ base64, mimeType: 'audio/wav' })
+        .transcribeAudio({ samples, sampleRate })
         .catch((err) => ({ ok: false, error: err?.message || 'ipc_transcribe_error' }));
 
       if (res?.ok && res.text && res.text.trim()) {
@@ -491,65 +502,86 @@ export class VoiceRecognition {
       this.isTranscribing = false;
       this.callbacks?.onTranscribing?.(false);
       this.callbacks?.onSpeechStateChange?.(false);
+
+      if (this.pendingUtterance && this.active && !this.isPaused) {
+        const next = this.pendingUtterance;
+        this.pendingUtterance = null;
+        this.processRecordedSamples(next.samples, next.sampleRate);
+      }
     }
   }
 
-  // Maneja el texto transcrito y aplica la lógica de activación por palabra clave "Capri"
+  // Maneja el texto transcrito con normalización bilingüe y activación por palabra clave "Capri"
   handleTranscription(rawText) {
-    const text = String(rawText || '').trim();
+    const text = normalizeSpanglishCommand(rawText);
     if (!text) return;
 
     console.log('[capri:voice] Escuchado:', text);
 
-    // Caso 1: Estábamos esperando la instrucción directa (se dijo "Capri" antes o se pulsó el mic)
+    // Caso 1: Estábamos esperando la instrucción directa (se dijo "Capri" antes, se pulsó el mic, o auto-followup)
     if (this.waitingForFollowup) {
-      this.clearFollowupTimer();
-      this.waitingForFollowup = false;
+      if (this.followupKind === 'auto' && isNoiseFiller(text)) {
+        return;
+      }
+
+      // Si dijo "Capri, ..." dentro de la ventana de seguimiento, quitar el wake word igualmente
+      const wakeInFollowup = extractWakeWord(text);
+      const command = wakeInFollowup.matched
+        ? (wakeInFollowup.command || '')
+        : text;
+
+      if (wakeInFollowup.matched && wakeInFollowup.isPrompt) {
+        this.setFollowupState(true, 8000, 'wake');
+        return;
+      }
+
+      this.clearFollowupState();
       this.callbacks?.onWakeWord?.({
         fullText: text,
-        command: text,
+        command,
         isPrompt: false,
+        implicitWake: false,
       });
       return;
     }
 
     // Caso 2: Comprobar si la frase incluye la palabra clave "Capri"
-    const match = WAKE_WORD_RE.exec(text) || EMBEDDED_CAPRI_RE.exec(text);
-    if (match) {
-      const instruction = (match[1] || '')
-        .replace(/^[,\s:;-]+/, '')
-        .replace(/[.!?¿¡]+$/g, '')
-        .trim();
-
+    const wake = extractWakeWord(text);
+    if (wake.matched) {
       this.onWakeWordDetected?.({
         fullText: text,
-        command: instruction,
-        isPrompt: instruction.length < 2,
+        command: wake.command,
+        isPrompt: wake.isPrompt,
       });
 
-      if (instruction.length >= 2) {
-        // Ejemplo: "Capri ejecuta docker ps" o "Capri abre brave"
-        this.clearFollowupTimer();
+      if (!wake.isPrompt && wake.command.length >= 2) {
+        this.clearFollowupState();
         this.callbacks?.onWakeWord?.({
           fullText: text,
-          command: instruction,
+          command: wake.command,
           isPrompt: false,
+          implicitWake: false,
         });
       } else {
-        // Solo dijo "Capri" -> despierta y espera la orden
-        this.waitingForFollowup = true;
-        this.clearFollowupTimer();
-        this.followupTimer = setTimeout(() => {
-          this.waitingForFollowup = false;
-          this.callbacks?.onFollowupTimeout?.();
-        }, 8000);
-
+        this.setFollowupState(true, 8000, 'wake');
         this.callbacks?.onWakeWord?.({
           fullText: text,
           command: '',
           isPrompt: true,
+          implicitWake: false,
         });
       }
+      return;
+    }
+
+    // Caso 2.5: Comando imperativo explícito en segundo plano sin decir "Capri" (ej. "Abre brave")
+    if (isDirectBackgroundCommand(text)) {
+      this.callbacks?.onWakeWord?.({
+        fullText: text,
+        command: text,
+        isPrompt: false,
+        implicitWake: true,
+      });
       return;
     }
 
@@ -559,7 +591,6 @@ export class VoiceRecognition {
   // Método legado / directo para pulsación única de botón
   async start({ onInterim, onResult, onError, onStateChange, lang = 'es-ES' } = {}) {
     if (this.alwaysOn && !this.isPaused) {
-      // Si la escucha continua ya está corriendo, entrar directamente a escuchar la orden
       this.triggerDirectListen();
       onStateChange?.(true);
       return;
@@ -578,8 +609,7 @@ export class VoiceRecognition {
   }
 
   stop() {
-    this.waitingForFollowup = false;
-    this.clearFollowupTimer();
+    this.clearFollowupState();
     this.callbacks?.onSpeechStateChange?.(false);
   }
 
@@ -589,8 +619,7 @@ export class VoiceRecognition {
 
   cleanup() {
     this.active = false;
-    this.waitingForFollowup = false;
-    this.clearFollowupTimer();
+    this.clearFollowupState();
     this.resetVadState();
     this.unbindAudioResumeListeners();
 
@@ -610,6 +639,7 @@ export class VoiceRecognition {
         this.processor.disconnect();
       } catch {}
       this.processor = null;
+      this.isWorkletNode = false;
     }
 
     if (this.audioStream) {
