@@ -12,6 +12,9 @@ const FALLBACK_FREE_MODELS = [
   'google/gemma-4-31b-it:free',
 ];
 const VISION_FALLBACK_MODELS = [
+  'nvidia/nemotron-3.5-super-vl:free',
+  'meta/muse-ember-1.1:free',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
   'google/gemma-4-26b-a4b-it:free',
   'google/gemma-4-31b-it:free',
 ];
@@ -140,6 +143,12 @@ async function postChatCompletions(body, apiKey, signal) {
   });
 }
 
+function hasImageContent(messages = []) {
+  return messages.some((m) =>
+    Array.isArray(m?.content) && m.content.some((p) => p?.type === 'image_url')
+  );
+}
+
 async function requestWithFallback(baseBody, keys, fallbackModels = FALLBACK_FREE_MODELS, signal) {
   const primaryModel = baseBody.model || getModel();
   const modelCandidates = [...new Set([primaryModel, ...fallbackModels])];
@@ -148,16 +157,26 @@ async function requestWithFallback(baseBody, keys, fallbackModels = FALLBACK_FRE
   for (let mIdx = 0; mIdx < modelCandidates.length; mIdx++) {
     const model = modelCandidates[mIdx];
     let tryWithoutTools = false;
+    let tryWithoutReasoning = false;
     let shouldTryNextModel = false;
 
     for (let kIdx = 0; kIdx < keys.length; kIdx++) {
       const key = keys[kIdx];
       let payload = { ...baseBody, model };
-      if (tryWithoutTools) {
-        delete payload.tools;
-      }
+      if (tryWithoutTools) delete payload.tools;
+      if (tryWithoutReasoning) delete payload.reasoning;
 
       let res = await postChatCompletions(payload, key, signal);
+
+      if (res.status === 400 && payload.reasoning) {
+        const errText = await res.clone().text().catch(() => '');
+        if (/reasoning/i.test(errText)) {
+          tryWithoutReasoning = true;
+          const stripped = { ...payload };
+          delete stripped.reasoning;
+          res = await postChatCompletions(stripped, key, signal);
+        }
+      }
 
       if ((res.status === 400 || res.status === 404) && payload.tools) {
         const errText = await res.clone().text().catch(() => '');
@@ -210,86 +229,120 @@ async function chat({ messages, model: modelOverride, tools = [], onToolCall }, 
   let fullText = '';
 
   for (let turn = 0; turn <= MAX_TOOL_TURNS; turn++) {
-    const body = {
-      model: activeModel,
-      messages: conversation,
-      stream: true,
-      temperature: 0.75,
-      max_tokens: 1024,
-      ...(openAiTools ? { tools: openAiTools } : {}),
-    };
+    const needsVision = hasImageContent(conversation);
+    const candidateModels = needsVision
+      ? [...new Set([
+          ...(activeModel === 'openrouter/free' ? [] : [activeModel]),
+          ...VISION_FALLBACK_MODELS,
+          'openrouter/free',
+        ])]
+      : [...new Set([activeModel, ...FALLBACK_FREE_MODELS])];
 
-    const { res, model: usedModel } = await requestWithFallback(body, keys, FALLBACK_FREE_MODELS, signal);
-    activeModel = usedModel;
-
-    const decoder = new TextDecoder();
-    let buffer = '';
     let turnText = '';
-    const toolCallsByIndex = new Map();
+    let toolCalls = [];
+    let usedModel = candidateModels[0];
 
-    const processLine = (line) => {
-      if (!line || line.startsWith(':')) return;
-      if (!line.startsWith('data:')) return;
-      const rawJson = line.slice(5).trim();
-      if (!rawJson || rawJson === '[DONE]') return;
-      try {
-        const parsed = JSON.parse(rawJson);
-        if (parsed.error) {
-          throw new Error(parsed.error.message || 'Error en stream de OpenRouter');
-        }
-        const choice = parsed.choices?.[0];
-        const delta = choice?.delta;
-        if (!delta) return;
+    for (let cIdx = 0; cIdx < candidateModels.length; cIdx++) {
+      const tryModel = candidateModels[cIdx];
+      const body = {
+        model: tryModel,
+        messages: conversation,
+        stream: true,
+        temperature: 0.75,
+        max_tokens: 1024,
+        reasoning: { effort: 'none' },
+        ...(openAiTools ? { tools: openAiTools } : {}),
+      };
 
-        if (typeof delta.content === 'string' && delta.content.length > 0) {
-          turnText += delta.content;
-          fullText += delta.content;
-          if (typeof onDelta === 'function') {
-            onDelta(delta.content);
+      const resp = await requestWithFallback(
+        body,
+        keys,
+        candidateModels.slice(cIdx + 1),
+        signal
+      );
+      usedModel = resp.model;
+
+      const decoder = new TextDecoder();
+      let buffer = '';
+      turnText = '';
+      const toolCallsByIndex = new Map();
+
+      const processLine = (line) => {
+        if (!line || line.startsWith(':')) return;
+        if (!line.startsWith('data:')) return;
+        const rawJson = line.slice(5).trim();
+        if (!rawJson || rawJson === '[DONE]') return;
+        try {
+          const parsed = JSON.parse(rawJson);
+          if (parsed.error) {
+            throw new Error(parsed.error.message || 'Error en stream de OpenRouter');
           }
-        }
+          const choice = parsed.choices?.[0];
+          const delta = choice?.delta;
+          if (!delta) return;
 
-        if (Array.isArray(delta.tool_calls)) {
-          for (const tc of delta.tool_calls) {
-            const idx = typeof tc.index === 'number' ? tc.index : 0;
-            let entry = toolCallsByIndex.get(idx);
-            if (!entry) {
-              entry = {
-                id: tc.id || `call_${turn}_${idx}`,
-                type: 'function',
-                function: { name: '', arguments: '' },
-              };
-              toolCallsByIndex.set(idx, entry);
-            }
-            if (tc.id) entry.id = tc.id;
-            if (tc.function?.name) entry.function.name += tc.function.name;
-            if (typeof tc.function?.arguments === 'string') {
-              entry.function.arguments += tc.function.arguments;
+          if (typeof delta.content === 'string' && delta.content.length > 0) {
+            turnText += delta.content;
+            fullText += delta.content;
+            if (typeof onDelta === 'function') {
+              onDelta(delta.content);
             }
           }
+
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const idx = typeof tc.index === 'number' ? tc.index : 0;
+              let entry = toolCallsByIndex.get(idx);
+              if (!entry) {
+                entry = {
+                  id: tc.id || `call_${turn}_${idx}`,
+                  type: 'function',
+                  function: { name: '', arguments: '' },
+                };
+                toolCallsByIndex.set(idx, entry);
+              }
+              if (tc.id) entry.id = tc.id;
+              if (tc.function?.name) entry.function.name += tc.function.name;
+              if (typeof tc.function?.arguments === 'string') {
+                entry.function.arguments += tc.function.arguments;
+              }
+            }
+          }
+        } catch (err) {
+          if (err?.message?.includes('Error en stream')) throw err;
         }
-      } catch (err) {
-        if (err?.message?.includes('Error en stream')) throw err;
-      }
-    };
+      };
 
-    for await (const chunk of res.body) {
-      buffer += decoder.decode(chunk, { stream: true });
-      let nl;
-      while ((nl = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, nl).trim();
-        buffer = buffer.slice(nl + 1);
-        processLine(line);
+      for await (const chunk of resp.res.body) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          processLine(line);
+        }
       }
-    }
-    if (buffer.trim()) {
-      processLine(buffer.trim());
+      if (buffer.trim()) {
+        processLine(buffer.trim());
+      }
+
+      toolCalls = [...toolCallsByIndex.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, tc]) => tc)
+        .filter((tc) => tc.function?.name);
+
+      if (turnText.trim() || toolCalls.length > 0) {
+        break;
+      }
+
+      const usedIdx = candidateModels.indexOf(usedModel);
+      if (usedIdx >= 0 && usedIdx > cIdx) {
+        cIdx = usedIdx;
+      }
+      console.warn(`[capri:openrouter] Modelo ${usedModel} devolvió respuesta vacía en chat, probando siguiente...`);
     }
 
-    const toolCalls = [...toolCallsByIndex.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, tc]) => tc)
-      .filter((tc) => tc.function?.name);
+    activeModel = usedModel;
 
     if (toolCalls.length > 0 && typeof onToolCall === 'function' && turn < MAX_TOOL_TURNS) {
       conversation.push({
@@ -370,27 +423,42 @@ async function vision({ persona, prompt, imageBase64, mimeType = 'image/jpeg', m
     ],
   });
 
-  try {
-    const { res, model: usedModel } = await requestWithFallback(
-      {
-        model,
-        messages,
-        stream: false,
-        temperature: 0.7,
-        max_tokens: 256,
-      },
-      keys,
-      VISION_FALLBACK_MODELS
-    );
-    const data = await res.json();
-    const text = String(data?.choices?.[0]?.message?.content || '').trim();
-    if (!text) {
-      return { ok: false, error: 'OpenRouter no devolvió descripción de la imagen.', model: usedModel };
+  const requested = modelOverride || getModel();
+  const candidates = [...new Set([
+    ...VISION_FALLBACK_MODELS,
+    ...(requested && !VISION_FALLBACK_MODELS.includes(requested) ? [requested] : []),
+  ])];
+
+  let lastError = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      const { res, model: usedModel } = await requestWithFallback(
+        {
+          model: candidate,
+          messages,
+          stream: false,
+          temperature: 0.7,
+          max_tokens: 512,
+          reasoning: { effort: 'none' },
+        },
+        keys,
+        candidates.slice(i + 1)
+      );
+      const data = await res.json();
+      const text = String(data?.choices?.[0]?.message?.content || '').trim();
+      if (text) {
+        return { ok: true, text, model: usedModel };
+      }
+      lastError = 'OpenRouter no devolvió descripción de la imagen.';
+      const usedIdx = candidates.indexOf(usedModel);
+      if (usedIdx > i) i = usedIdx;
+    } catch (err) {
+      lastError = err?.message || 'Error en visión de OpenRouter';
     }
-    return { ok: true, text, model: usedModel };
-  } catch (err) {
-    return { ok: false, error: err?.message || 'Error en visión de OpenRouter', model };
   }
+
+  return { ok: false, error: lastError || 'Error en visión de OpenRouter', model: requested };
 }
 
 module.exports = {

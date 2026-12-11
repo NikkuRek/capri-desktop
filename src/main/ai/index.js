@@ -3,6 +3,9 @@
 // Despachador unificado de Inteligencia Artificial para Capri.
 // Soporta Google Gemini 4 Hydrogen y Llama 3 (Ollama local).
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const gemini = require('./gemini');
 const openrouter = require('./openrouter');
 const ollama = require('./ollama');
@@ -212,9 +215,79 @@ async function status(cfg = {}) {
   }
 }
 
+const IMAGE_PATH_RE = /(?:~\/|\/)[^\s"'`<>]+\.(?:png|jpe?g|webp|gif)\b/gi;
+const MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+function attachLocalImages(messages = [], provider) {
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === 'user' && typeof messages[i]?.content === 'string') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return messages;
+
+  const text = messages[lastUserIdx].content;
+  const matches = text.match(IMAGE_PATH_RE);
+  if (!matches || !matches.length) return messages;
+
+  const attachments = [];
+  for (const rawPath of [...new Set(matches)].slice(0, 3)) {
+    const resolved = rawPath.startsWith('~/')
+      ? path.join(os.homedir(), rawPath.slice(2))
+      : rawPath;
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size === 0 || stat.size > 8 * 1024 * 1024) continue;
+      const ext = path.extname(resolved).toLowerCase();
+      const mimeType = MIME_BY_EXT[ext] || 'image/jpeg';
+      const base64 = fs.readFileSync(resolved).toString('base64');
+      attachments.push({ mimeType, base64 });
+    } catch {
+      // Archivo no accesible, ignorar
+    }
+  }
+  if (!attachments.length) return messages;
+
+  const cloned = messages.map((m) => ({ ...m }));
+  if (provider === 'gemini') {
+    cloned[lastUserIdx] = {
+      role: 'user',
+      parts: [
+        { text },
+        ...attachments.map((a) => ({ inlineData: { mimeType: a.mimeType, data: a.base64 } })),
+      ],
+    };
+  } else if (provider === 'openrouter') {
+    cloned[lastUserIdx] = {
+      role: 'user',
+      content: [
+        { type: 'text', text },
+        ...attachments.map((a) => ({
+          type: 'image_url',
+          image_url: { url: `data:${a.mimeType};base64,${a.base64}` },
+        })),
+      ],
+    };
+  } else {
+    cloned[lastUserIdx] = {
+      ...cloned[lastUserIdx],
+      images: attachments.map((a) => a.base64),
+    };
+  }
+  return cloned;
+}
+
 async function chat({ messages, provider: reqProvider, model, onToolStatus }, onDelta, signal) {
   const provider = reqProvider || (gemini.getApiKey() ? 'gemini' : (openrouter.getApiKey() ? 'openrouter' : 'ollama'));
-  const enrichedMessages = injectMemoryContext(messages);
+  const enrichedMessages = attachLocalImages(injectMemoryContext(messages), provider);
 
   const notifyToolCall = async (name, args) => {
     try {
