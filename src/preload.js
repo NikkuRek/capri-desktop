@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('host', {
   claudeFound: () => ipcRenderer.invoke('claude:found'),
   openClaudeHelp: () => ipcRenderer.send('claude:help'),
   toggleCompact: () => ipcRenderer.invoke('window:toggle-compact'),
+  setLayout: (layout) => ipcRenderer.invoke('window:set-layout', layout),
   toggleVisible: () => ipcRenderer.invoke('window:toggle-visible'),
   windowsNow: () => ipcRenderer.invoke('windows:get'),
   closePage: (id, key) => ipcRenderer.invoke('windows:closePage', { id, key }),

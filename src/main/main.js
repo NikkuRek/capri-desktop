@@ -194,10 +194,18 @@ function compactDimensions(scale = 0.6, expanded = false) {
   return { width: w, height: h };
 }
 
+function resolveLayout(cfg = config.load()) {
+  if (cfg.layout === 'compact' || cfg.layout === 'overlay' || cfg.layout === 'full-experience') {
+    return cfg.layout;
+  }
+  return cfg.compact ? 'compact' : 'overlay';
+}
+
 function targetBounds() {
   const td = targetDisplay();
   const { workArea, bounds } = td;
   const cfg = config.load();
+  const layout = resolveLayout(cfg);
 
   if (!cfg.visible) {
     // Modo chip ultra-compacto: apenas un pequeño icono en la esquina inferior izquierda
@@ -212,7 +220,17 @@ function targetBounds() {
     };
   }
 
-  if (cfg.compact) {
+  if (layout === 'full-experience') {
+    return {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      gap: 0,
+    };
+  }
+
+  if (layout === 'compact') {
     const dims = compactDimensions(cfg.scale, isOverlayExpanded);
     const w = Math.min(dims.width, workArea.width);
     const h = Math.min(dims.height, workArea.height);
@@ -291,6 +309,11 @@ function fitOverlay() {
   if (!overlay) return;
   const { area, gap } = overlayArea();
   overlay.setBounds(area);
+  if (process.platform === 'linux' && typeof overlay.setShape === 'function' && resolveLayout() === 'full-experience') {
+    try {
+      overlay.setShape([{ x: 0, y: 0, width: area.width, height: area.height }]);
+    } catch {}
+  }
   overlay.webContents.send('overlay:resize', { width: area.width, height: area.height, gap });
   if (process.platform === 'linux') {
     syncNiriWindowPosition(area.x, area.y, targetDisplay());
@@ -314,9 +337,10 @@ function moveOverlay(id) {
 
 function rearmOverlay() {
   if (!overlay || overlay.isDestroyed()) return;
+  const isFullExp = resolveLayout() === 'full-experience';
   if (process.platform !== 'linux') {
     overlay.setIgnoreMouseEvents(false);
-    overlay.setIgnoreMouseEvents(true, { forward: true });
+    if (!isFullExp) overlay.setIgnoreMouseEvents(true, { forward: true });
   }
   overlay.setAlwaysOnTop(true, 'screen-saver');
   fitOverlay();
@@ -356,7 +380,7 @@ function createOverlay() {
   });
 
   overlay.setAlwaysOnTop(true, 'screen-saver');
-  if (process.platform !== 'linux') {
+  if (process.platform !== 'linux' && resolveLayout() !== 'full-experience') {
     overlay.setIgnoreMouseEvents(true, { forward: true });
   }
 
@@ -398,12 +422,34 @@ function toggleVisible(force) {
   rebuildTray();
 }
 
-function toggleCompact(force) {
-  const compact = typeof force === 'boolean' ? force : !config.load().compact;
-  config.save({ compact });
+function setLayout(nextLayout) {
+  const valid = ['compact', 'overlay', 'full-experience'];
+  const layout = valid.includes(nextLayout) ? nextLayout : 'compact';
+  const patch = { layout, compact: layout === 'compact' };
+  if (layout === 'full-experience') {
+    patch.visible = true;
+  }
+  config.save(patch);
   fitOverlay();
+  if (process.platform !== 'linux' && overlay && !overlay.isDestroyed()) {
+    if (layout === 'full-experience') overlay.setIgnoreMouseEvents(false);
+    else overlay.setIgnoreMouseEvents(true, { forward: true });
+  }
+  overlay?.showInactive();
   rebuildTray();
-  overlay?.webContents.send('capri:config', rendererConfig());
+  const cfg = rendererConfig();
+  overlay?.webContents.send('capri:config', cfg);
+  return cfg;
+}
+
+function toggleCompact(force) {
+  if (typeof force === 'boolean') {
+    return setLayout(force ? 'compact' : 'overlay');
+  }
+  const order = ['compact', 'overlay', 'full-experience'];
+  const cur = resolveLayout();
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  return setLayout(next);
 }
 
 function resolveLang() {
@@ -412,7 +458,8 @@ function resolveLang() {
 
 function rendererConfig() {
   const cfg = config.load();
-  return { ...cfg, lang: resolveLang(cfg.lang), langSetting: cfg.lang };
+  const layout = resolveLayout(cfg);
+  return { ...cfg, layout, compact: layout === 'compact', lang: resolveLang(cfg.lang), langSetting: cfg.lang };
 }
 
 function updateConfig(patch) {
@@ -550,11 +597,27 @@ function rebuildTray() {
       click: (item) => updateConfig({ wander: item.checked }),
     },
     {
-      label: t.compact || 'Modo compacto (Widget)',
-      accelerator: 'Ctrl+Alt+V',
-      type: 'checkbox',
-      checked: Boolean(cfg.compact),
-      click: (item) => toggleCompact(item.checked),
+      label: t.layout || 'Disposición de pantalla',
+      submenu: [
+        {
+          label: t.layoutCompact || 'Modo recortado (Widget)',
+          type: 'radio',
+          checked: resolveLayout(cfg) === 'compact',
+          click: () => setLayout('compact'),
+        },
+        {
+          label: t.layoutOverlay || 'Pantalla completa (Overlay transparente)',
+          type: 'radio',
+          checked: resolveLayout(cfg) === 'overlay',
+          click: () => setLayout('overlay'),
+        },
+        {
+          label: t.layoutFullExperience || 'Full Experience (Pantalla dedicada)',
+          type: 'radio',
+          checked: resolveLayout(cfg) === 'full-experience',
+          click: () => setLayout('full-experience'),
+        },
+      ],
     },
     {
       label: t.startup || 'Iniciar al encender el sistema',
@@ -629,7 +692,7 @@ function createTray() {
 
 function registerIpc() {
   ipcMain.on('overlay:interactive', (_e, on) => {
-    if (process.platform !== 'linux') {
+    if (process.platform !== 'linux' && resolveLayout() !== 'full-experience') {
       overlay?.setIgnoreMouseEvents(!on, { forward: true });
     }
   });
@@ -642,7 +705,8 @@ function registerIpc() {
   ipcMain.on('overlay:set-shape', (_e, rects) => {
     if (!overlay || overlay.isDestroyed()) return;
     const cfg = config.load();
-    if (cfg.compact || !cfg.visible) return;
+    const layout = resolveLayout(cfg);
+    if (layout === 'compact' || layout === 'full-experience' || !cfg.visible) return;
     if (process.platform === 'linux' && typeof overlay.setShape === 'function') {
       try {
         if (!Array.isArray(rects) || !rects.length) return;
@@ -685,6 +749,7 @@ function registerIpc() {
   ipcMain.handle('guide:claudeFolder', () => ({ found: false, dir: '' }));
   ipcMain.handle('config:set', (_e, patch) => updateConfig(patch));
   ipcMain.handle('window:toggle-compact', () => toggleCompact());
+  ipcMain.handle('window:set-layout', (_e, layout) => setLayout(layout));
   ipcMain.handle('window:toggle-visible', () => toggleVisible());
   ipcMain.on('menu:open', () => trayMenu?.popup({ window: overlay }));
   ipcMain.handle('windows:get', () => lastWindows);
@@ -923,6 +988,8 @@ function main() {
         const name = cmd.name || cmd.command;
         if (name === 'visible' || name === 'toggle-visible') toggleVisible();
         else if (name === 'compact' || name === 'toggle-compact') toggleCompact();
+        else if (name === 'full-experience') setLayout('full-experience');
+        else if (name === 'layout' && cmd.layout) setLayout(cmd.layout);
         else if (name) sendCommand(name, cmd.payload || cmd);
       },
     });

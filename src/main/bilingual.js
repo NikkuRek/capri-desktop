@@ -141,7 +141,6 @@ function toBilingualPhonetic(word) {
   let w = normalizeText(word).replace(/\s+/g, '');
   if (!w) return '';
 
-  // Patrones vocálicos ingleses comunes (CVCe y dígrafos) antes del mapeo consonántico
   w = w
     .replace(/you/g, 'yu')
     .replace(/([bcdfghjklmnpqrstvwxyz])a([bcdfghjklmnpqrstvwxyz])e\b/g, '$1ei$2')
@@ -152,7 +151,6 @@ function toBilingualPhonetic(word) {
     .replace(/a[iy]/g, 'ei')
     .replace(/e\b/g, (match, offset, str) => (str.length > 3 ? '' : match));
 
-  // Normalización consonántica hispano-inglesa
   w = w
     .replace(/^sp/, 'esp')
     .replace(/^st/, 'est')
@@ -234,7 +232,6 @@ function bilingualMatchScore(query, target) {
   const tTokens = nt.split(' ').filter((tok) => tok && !TOKEN_STOPWORDS.has(tok));
   const candidateTokens = tTokens.length ? tTokens : nt.split(' ').filter(Boolean);
 
-  // Coincidencia fonética exacta sobre cadena compacta o token principal
   const pq = toBilingualPhonetic(qCompact);
   const pt = toBilingualPhonetic(tCompact);
   if (pq.length >= 3 && pt.length >= 3 && pq === pt) {
@@ -249,7 +246,6 @@ function bilingualMatchScore(query, target) {
     }
   }
 
-  // Coincidencia fonética por tokens múltiples
   if (qTokens.length > 1 && candidateTokens.length >= qTokens.length) {
     let exactPhoneticTokens = 0;
     for (const qt of qTokens) {
@@ -263,7 +259,6 @@ function bilingualMatchScore(query, target) {
     }
   }
 
-  // Similitud difusa estricta solo para palabras suficientemente largas (>= 4)
   const comparePairs = [[pq, pt]];
   if (qTokens.length === 1) {
     for (const tok of candidateTokens) {

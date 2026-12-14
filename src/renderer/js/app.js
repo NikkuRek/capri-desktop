@@ -16,6 +16,7 @@ import { Breaks } from './breaks.js';
 import { Care } from './care.js';
 import { Look } from './look.js';
 import { Pc } from './pc.js';
+import { StageBackground } from './stage-bg.js';
 import { linesFor } from './lines.js';
 import { pick, fmt, reducedMotion } from './util.js';
 
@@ -53,10 +54,12 @@ async function boot() {
     document.fonts.load('400 11px "JetBrains Mono"'),
   ]);
   document.documentElement.lang = config.lang;
-  // her animations: like Windows, full or reduced (her menu)
+  let stageBg = null;
+  const layoutOf = (cfg) => cfg.layout || (cfg.compact ? 'compact' : 'overlay');
   const applyMotion = (setting) => {
     reducedMotion.setting = setting || 'auto';
     document.documentElement.dataset.motion = reducedMotion.matches ? 'reduced' : 'full';
+    stageBg?.setActive(layoutOf(config) === 'full-experience');
   };
   applyMotion(config.motion);
   reducedMotion.onSystemChange(() => applyMotion(reducedMotion.setting));
@@ -65,6 +68,19 @@ async function boot() {
     document.documentElement.dataset.theme = theme || 'nightcity';
   };
   applyTheme(config.theme);
+
+  const applyLayout = (cfg) => {
+    const mode = layoutOf(cfg);
+    document.documentElement.dataset.layout = mode;
+    stageBg?.setActive(mode === 'full-experience');
+  };
+  const effectiveScale = (cfg) => {
+    if (layoutOf(cfg) === 'full-experience') {
+      return Math.max(cfg.scale || 0.8, Math.min(1.35, (innerHeight * 0.62) / SPRITE.height));
+    }
+    return cfg.scale;
+  };
+  applyLayout(config);
 
   const fx = new FxLayer(document.getElementById('fx'), {
     cutins: Object.fromEntries(CUTINS.map((name, i) => [name, cutins[i]])),
@@ -96,10 +112,22 @@ async function boot() {
     voice,
   });
   capri.wander = config.wander;
-  capri.possessWindows = config.possess;
+  capri.possessWindows = (config.compact || layoutOf(config) === 'full-experience') ? false : config.possess;
   capri.restOn = config.rest || 'corner';
   capri.setView(innerWidth, innerHeight, innerHeight - floorGap);
-  capri.setScale(config.scale);
+  capri.setScale(effectiveScale(config));
+
+  stageBg = new StageBackground({
+    root: document.getElementById('stage-bg'),
+    getMode: () => capri.mode,
+    getState: () => ({
+      mode: capri.mode,
+      speaking: Boolean(panel.visible),
+      x: capri.x,
+      y: capri.y,
+    }),
+  });
+  stageBg.setActive(layoutOf(config) === 'full-experience');
 
   const mission = new Mission();
   const brain = new Brain({ capri, panel, voice, host, mission, lang: config.lang, assistant: config.assistant });
@@ -136,6 +164,7 @@ async function boot() {
   const onChip = () => Boolean(chip.visible && mouse && chip.contains(mouse.x, mouse.y, 0));
   const isHit = (x, y) => {
     if (typeof x !== 'number' || typeof y !== 'number') return false;
+    if (layoutOf(config) === 'full-experience') return true;
     if (capri.dragging) return true;
     const r = panel.rect();
     if (r && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
@@ -144,13 +173,13 @@ async function boot() {
     return Boolean(capri.hit(x, y));
   };
   const refreshHit = (x = mouse?.x, y = mouse?.y) => {
-    if (capri.dragging) return setInteractive(true);
+    if (capri.dragging || layoutOf(config) === 'full-experience') return setInteractive(true);
     if (x == null || y == null) return setInteractive(false);
     document.body.style.cursor = onChip() ? 'pointer' : '';
     return setInteractive(isHit(x, y));
   };
   const updateInputShape = () => {
-    if (capri.dragging) {
+    if (capri.dragging || layoutOf(config) === 'full-experience') {
       host.setShape?.([{ x: 0, y: 0, width: innerWidth, height: innerHeight }]);
       return;
     }
@@ -202,6 +231,7 @@ async function boot() {
     if (now - lastMove > AWAY_MS) onBack?.(now - lastMove);
     lastMove = now;
     mouse = { x: e.clientX, y: e.clientY };
+    stageBg?.onPointer(e.clientX, e.clientY);
     refreshHit(e.clientX, e.clientY);
     hoverChip();
   });
@@ -641,13 +671,28 @@ async function boot() {
   host.windowsNow().then((data) => data && capri.setWindows(data));
 
   // her window resized, or moved to another screen (whose pixels may be another size)
+  const centerStageCapri = (width, height) => {
+    capri.pos.x = Math.round(width / 2);
+    capri.pos.y = Math.round(height * 0.80);
+    capri.place();
+  };
+
   let dpr = window.devicePixelRatio;
   const applySize = ({ width, height, gap = 0 }) => {
     floorGap = gap;
     fx.resize(width, height);
+    stageBg?.resize(width, height);
     chip.place(width, height - gap, { center: Boolean(config.compact) });
     capri.setView(width, height, height - gap);
-    if (config.compact) {
+    const targetScale = effectiveScale(config);
+    if (Math.abs(targetScale - capri.scale) > 0.005) {
+      capri.setScale(targetScale);
+    }
+    if (layoutOf(config) === 'full-experience') {
+      if (capri.stance === 'stand' && !capri.dragging && !capri.busy) {
+        centerStageCapri(width, height);
+      }
+    } else if (config.compact) {
       const s = capri.scale;
       capri.pos.x = Math.round((SPRITE.pad + SPRITE.feet.x) * s + 12);
       capri.pos.y = Math.round((SPRITE.pad + SPRITE.feet.y) * s + 12);
@@ -655,7 +700,7 @@ async function boot() {
     }
     if (window.devicePixelRatio !== dpr) {
       dpr = window.devicePixelRatio;
-      capri.setScale(capri.scale); // her drawing redone at the new screen's pixels
+      capri.setScale(effectiveScale(config)); // her drawing redone at the new screen's pixels
     }
     updateInputShape();
   };
@@ -712,9 +757,12 @@ async function boot() {
 
   host.onConfig((cfg) => {
     const wasCompact = config.compact;
+    const wasLayout = layoutOf(config);
     const wasScale = config.scale;
     const wasVisible = config.visible;
     config = { ...config, ...cfg };
+    const nextLayout = layoutOf(config);
+    applyLayout(config);
     voice.configure(cfg);
     jealousy.enabled = cfg.jealous !== false;
     jealousy.closePages = cfg.closePages !== false;
@@ -723,8 +771,8 @@ async function boot() {
     if ('breaks' in cfg) breaks.enabled = cfg.breaks !== false;
     wantsOut = cfg.visible !== false;
     reminders.sync(cfg.reminders); // one may have been cancelled from her menu
-    capri.wander = cfg.compact ? false : cfg.wander;
-    capri.possessWindows = cfg.compact ? false : cfg.possess;
+    capri.wander = (config.compact || nextLayout === 'full-experience') ? false : cfg.wander;
+    capri.possessWindows = (config.compact || nextLayout === 'full-experience') ? false : cfg.possess;
     capri.restOn = cfg.rest || 'corner';
     applyMotion(cfg.motion);
     applyTheme(cfg.theme);
@@ -743,14 +791,20 @@ async function boot() {
     brain.custom = mine(cfg);
     brain.assistant = cfg.assistant;
     panel.labels = linesFor(cfg.lang, cfg.assistant);
-    if (cfg.scale !== capri.scale) capri.setScale(cfg.scale);
+    const targetScale = effectiveScale(config);
+    if (Math.abs(targetScale - capri.scale) > 0.005) capri.setScale(targetScale);
     if (cfg.lang !== brain.lang) {
       brain.lang = cfg.lang;
       panel.labels = linesFor(cfg.lang, cfg.assistant);
       document.documentElement.lang = cfg.lang;
     }
-    if (cfg.compact !== wasCompact || cfg.scale !== wasScale || cfg.visible !== wasVisible) {
+    if (nextLayout !== wasLayout || config.compact !== wasCompact || cfg.scale !== wasScale || cfg.visible !== wasVisible) {
       applySize({ width: innerWidth, height: innerHeight, gap: floorGap });
+      if (nextLayout === 'full-experience' && wasLayout !== 'full-experience') {
+        capri.wake();
+        centerStageCapri(innerWidth, innerHeight);
+      }
+      refreshHit();
     }
   });
 
@@ -968,11 +1022,13 @@ async function boot() {
 
   // entrance: her face big in the corner says hi, then she dives down to her spot
   // (put away last time: she starts in her biochip)
-  if (config.compact) {
+  if (config.compact || layoutOf(config) === 'full-experience') {
     applySize({ width: innerWidth, height: innerHeight, gap: floorGap });
   }
   if (config.visible === false) capri.stowNow();
-  else if (intro && !config.compact) await capri.intro(capri.spot('post'));
+  else if (layoutOf(config) === 'full-experience') {
+    await capri.materialize({ x: Math.round(innerWidth / 2), y: Math.round(innerHeight * 0.80) });
+  } else if (intro && !config.compact) await capri.intro(capri.spot('post'));
   else await capri.materialize(capri.spot('post'));
   // Windows has its animations off and she's following it: she barely moves. The first time, she
   // says so and asks whether to move anyway (her menu › Animations changes it later).

@@ -16,6 +16,7 @@ const DEFAULTS = {
   possess: true,     // now and then she dives into the window she sits on and takes it over
   visible: true,
   compact: true,     // small widget box vs fullscreen
+  layout: 'compact', // 'compact' | 'overlay' | 'full-experience'
   theme: 'nightcity', // 'nightcity' | 'classic'
   breaks: true,      // pausas de salud tras dos horas sin descanso (breaks.js)
   setups: {},        // setups guardados por nombre (setups.js)

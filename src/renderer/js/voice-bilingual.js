@@ -84,6 +84,9 @@ const DIRECT_BACKGROUND_RE = new RegExp(
   'iu'
 );
 
+const NOISE_FILLER_RE =
+  /^(?:[.\s,!?¿¡…♪-]+|eh+|ah+|oh+|mm+|hm+|mmm+|uh+|um+|este+|bueno|vale|ok|okay|gracias|subt[ií]tulos?|suscr[ií]bete|amara\.org)$/iu;
+
 /**
  * Normaliza comandos bilingües y Spanglish fonético en el cliente (voz o chat escrito).
  * @param {string} rawText
@@ -133,9 +136,6 @@ export function normalizeSpanglishCommand(rawText) {
  * @param {string} rawText
  * @returns {{ matched: boolean, command: string, isPrompt: boolean }}
  */
-const NOISE_FILLER_RE =
-  /^(?:[.\s,!?¿¡…♪-]+|eh+|ah+|oh+|mm+|hm+|mmm+|uh+|um+|este+|bueno|vale|ok|okay|gracias|subt[ií]tulos?|suscr[ií]bete|amara\.org)$/iu;
-
 export function extractWakeWord(rawText) {
   const normalized = normalizeSpanglishCommand(rawText);
   if (!normalized) return { matched: false, command: '', isPrompt: false };
