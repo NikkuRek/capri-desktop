@@ -619,10 +619,15 @@ function rebuildTray() {
   const reminders = [...(cfg.reminders || [])].sort((a, b) => a.at - b.at);
   const when = (at) => {
     const d = new Date(at);
-    const sameDay = d.toDateString() === new Date().toDateString();
-    return new Intl.DateTimeFormat(lang, sameDay
-      ? { hour: '2-digit', minute: '2-digit' }
-      : { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
+    const now = new Date();
+    const sameDay = d.toDateString() === now.toDateString();
+    if (sameDay) {
+      return new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' }).format(d);
+    }
+    const diffDays = (d.getTime() - now.getTime()) / (24 * 3600 * 1000);
+    return new Intl.DateTimeFormat(lang, diffDays <= 6
+      ? { weekday: 'short', hour: '2-digit', minute: '2-digit' }
+      : { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
   };
   const cancelReminder = (id) => updateConfig({ reminders: (config.load().reminders || []).filter((r) => r.id !== id) });
 
@@ -684,6 +689,25 @@ function rebuildTray() {
   ];
 
   const actionsSubmenu = [
+    { label: t.voiceRec, accelerator: 'Ctrl+Alt+M', click: () => sendCommand('voice') },
+    { label: t.lookNow, click: () => sendCommand('look') },
+    {
+      label: t.reminders,
+      submenu: reminders.length
+        ? reminders.map((r) => ({
+          label: `${when(r.at)} · ${(r.text || '…').slice(0, 50)}`,
+          submenu: [{ label: t.cancelReminder, click: () => cancelReminder(r.id) }],
+        }))
+        : [{ label: t.noReminders, enabled: false }],
+    },
+    {
+      label: t.commands,
+      submenu: commands.listCommands().map((cmd) => ({
+        label: cmd.label,
+        click: () => commands.runCommand(cmd.id),
+      })),
+    },
+    { type: 'separator' },
     { label: t.teleport, accelerator: 'Ctrl+Alt+T', click: () => sendCommand('teleport') },
     { label: t.satellite, accelerator: 'Ctrl+Alt+S', click: () => sendCommand('satellite') },
     { label: t.demo, click: playDemo },
@@ -852,6 +876,25 @@ function rebuildTray() {
       ],
     },
     {
+      label: t.sound,
+      submenu: [
+        {
+          label: t.mute,
+          type: 'checkbox',
+          checked: Boolean(cfg.muted),
+          click: (item) => updateConfig({ muted: item.checked }),
+        },
+        { type: 'separator' },
+        {
+          label: t.soundsDir,
+          click: () => {
+            fs.mkdirSync(userSoundsDir(), { recursive: true });
+            shell.openPath(userSoundsDir());
+          },
+        },
+      ],
+    },
+    {
       label: t.motion,
       submenu: [
         ['auto', t.motionAuto],
@@ -884,6 +927,12 @@ function rebuildTray() {
     },
   ];
 
+  const personalizationAiSubmenu = [
+    { label: t.custom, click: () => sendCommand('customize') },
+    { label: t.chatModel, submenu: aiModelSubmenu },
+    { label: t.behavior, submenu: behaviorSubmenu },
+  ];
+
   const systemSubmenu = [
     {
       label: t.mode,
@@ -911,55 +960,14 @@ function rebuildTray() {
   ];
 
   const menuItems = [
-    { label: isFull ? t.online(PORT) : t.onlineOnlyView, enabled: false },
-    { label: t.sync(Math.min(100, Math.floor(xp / 10)), t.stages[stage]), enabled: false },
+    { label: `${isFull ? t.online(PORT) : t.onlineOnlyView} · ${Math.min(100, Math.floor(xp / 10))}%`, enabled: false },
     { type: 'separator' },
     { label: t.talk, click: () => sendCommand('chat') },
-    { label: t.voiceRec, accelerator: 'Ctrl+Alt+M', click: () => sendCommand('voice') },
-    { label: t.lookNow, click: () => sendCommand('look') },
-    {
-      label: t.reminders,
-      submenu: reminders.length
-        ? reminders.map((r) => ({
-          label: `${when(r.at)} · ${(r.text || '…').slice(0, 50)}`,
-          submenu: [{ label: t.cancelReminder, click: () => cancelReminder(r.id) }],
-        }))
-        : [{ label: t.noReminders, enabled: false }],
-    },
-    {
-      label: t.commands,
-      submenu: commands.listCommands().map((cmd) => ({
-        label: cmd.label,
-        click: () => commands.runCommand(cmd.id),
-      })),
-    },
     { label: t.actions, submenu: actionsSubmenu },
-    { label: t.custom, click: () => sendCommand('customize') },
-    { label: cfg.visible ? t.hide : t.show, accelerator: 'Ctrl+Alt+C', click: () => toggleVisible() },
-    { type: 'separator' },
-    { label: t.chatModel, submenu: aiModelSubmenu },
-    { label: t.behavior, submenu: behaviorSubmenu },
+    { label: t.personalizationAi, submenu: personalizationAiSubmenu },
     { label: t.appearance, submenu: appearanceSubmenu },
-    {
-      label: t.sound,
-      submenu: [
-        {
-          label: t.mute,
-          type: 'checkbox',
-          checked: Boolean(cfg.muted),
-          click: (item) => updateConfig({ muted: item.checked }),
-        },
-        { type: 'separator' },
-        {
-          label: t.soundsDir,
-          click: () => {
-            fs.mkdirSync(userSoundsDir(), { recursive: true });
-            shell.openPath(userSoundsDir());
-          },
-        },
-      ],
-    },
     { label: t.systemMenu, submenu: systemSubmenu },
+    { label: cfg.visible ? t.hide : t.show, accelerator: 'Ctrl+Alt+C', click: () => toggleVisible() },
     { type: 'separator' },
     { label: t.quit, click: () => app.quit() },
   ];
@@ -1073,8 +1081,23 @@ function registerIpc() {
       const model = provider === 'ollama'
         ? cfg.ollamaModel
         : (provider === 'openrouter' ? cfg.openrouterModel : undefined);
+      const onReminderAdd = ({ text, at }) => {
+        const list = [...(config.load().reminders || [])];
+        const norm = (s) => String(s || '').toLowerCase().trim();
+        const duplicate = list.some((r) => Math.abs(r.at - at) < 5 * 60 * 1000 && norm(r.text) === norm(text));
+        if (duplicate) return { duplicate: true };
+        const entry = {
+          id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          at,
+          text,
+          made: Date.now(),
+        };
+        list.push(entry);
+        updateConfig({ reminders: list });
+        return { duplicate: false, entry };
+      };
       const text = await ai.chat(
-        { messages, provider, model, onToolStatus },
+        { messages, provider, model, onToolStatus, onReminderAdd },
         sendDelta,
         abort.signal
       );

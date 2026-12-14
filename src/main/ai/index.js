@@ -76,6 +76,24 @@ const SYSTEM_TOOLS = [
       required: ['action'],
     },
   },
+  {
+    name: 'crear_recordatorio',
+    description: 'Guarda un recordatorio programado en la agenda de Capri cuando el usuario pide que le recuerdes algo en una fecha u hora específica y no aparece ya guardado en la lista de recordatorios actuales.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: "Qué recordar al usuario (ej. 'pagar la luz', 'llamar a mamá').",
+        },
+        datetime_iso: {
+          type: 'string',
+          description: "Fecha y hora local en formato ISO-8601 sin Z (ej. '2026-12-15T09:00:00'). Si el usuario no especifica hora, usa las 09:00:00.",
+        },
+      },
+      required: ['text', 'datetime_iso'],
+    },
+  },
 ];
 
 function injectMemoryContext(messages = []) {
@@ -97,7 +115,7 @@ function injectMemoryContext(messages = []) {
   return cloned;
 }
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, ctx = {}) {
   if (name === 'recordar_hecho') {
     const saved = memory.saveFact(args.concept, args.fact);
     return {
@@ -147,6 +165,23 @@ async function handleToolCall(name, args = {}) {
       status: res.ok ? 'success' : 'error',
       message: res.ok ? res.message : res.error,
     };
+  }
+  if (name === 'crear_recordatorio') {
+    const text = String(args?.text ?? '').trim().slice(0, 140);
+    const at = Date.parse(String(args?.datetime_iso ?? '').trim());
+    if (!text || !Number.isFinite(at) || at <= Date.now()) {
+      return { status: 'error', message: 'Fecha u hora inválida o en el pasado.' };
+    }
+    if (typeof ctx.onReminderAdd === 'function') {
+      const saved = ctx.onReminderAdd({ text, at });
+      return {
+        status: 'success',
+        message: saved?.duplicate
+          ? 'El recordatorio ya estaba guardado.'
+          : `Recordatorio guardado: "${text}" para ${new Date(at).toLocaleString('es')}.`,
+      };
+    }
+    return { status: 'error', message: 'No hay gestor de recordatorios conectado.' };
   }
   return { status: 'error', message: `Herramienta no soportada: ${name}` };
 }
@@ -285,14 +320,14 @@ function attachLocalImages(messages = [], provider) {
   return cloned;
 }
 
-async function chat({ messages, provider: reqProvider, model, onToolStatus }, onDelta, signal) {
+async function chat({ messages, provider: reqProvider, model, onToolStatus, onReminderAdd }, onDelta, signal) {
   const provider = reqProvider || (gemini.getApiKey() ? 'gemini' : (openrouter.getApiKey() ? 'openrouter' : 'ollama'));
   const enrichedMessages = attachLocalImages(injectMemoryContext(messages), provider);
 
   const notifyToolCall = async (name, args) => {
     try {
       onToolStatus?.({ tool: name, status: 'started' });
-      return await handleToolCall(name, args);
+      return await handleToolCall(name, args, { onReminderAdd });
     } finally {
       onToolStatus?.({ tool: name, status: 'finished' });
     }
