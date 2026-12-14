@@ -5,9 +5,9 @@
 
 import { fmt } from './util.js';
 
-// the services that take a key, in the order she offers them (the first two have a free tier)
-const KEYED = ['groq', 'gemini', 'openrouter', 'openai', 'mistral', 'deepseek'];
-const NAMES = { groq: 'Groq', gemini: 'Gemini', openrouter: 'OpenRouter', openai: 'OpenAI', mistral: 'Mistral', deepseek: 'DeepSeek' };
+// Proveedores con clave API soportados por esta versión
+const KEYED = ['gemini', 'openrouter'];
+const NAMES = { gemini: 'Gemini', openrouter: 'OpenRouter' };
 const ROOMY = 12 * 2 ** 30; // enough memory for the bigger model
 
 export class Setup {
@@ -89,14 +89,12 @@ export class Setup {
       line: t.who,
       quote: [why, t.whoHow].filter(Boolean).join('\n'),
       actions: [
-        { id: 'local', label: t.local, primary: true },
-        { id: 'online', label: t.online },
-        { id: 'key', label: t.key },
+        { id: 'key', label: t.key, primary: true },
+        { id: 'local', label: t.local },
         { id: 'later', label: t.later },
       ],
     });
     if (id === 'local') return this.ollama();
-    if (id === 'online') return this.use('pollinations');
     if (id === 'key') return this.pickKeyed();
     return false;
   }

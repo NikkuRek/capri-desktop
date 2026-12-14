@@ -2,9 +2,16 @@
 
 // Cliente para Google Gemini API (por defecto Gemini 4 Hydrogen).
 // Conexión directa mediante REST API oficial de Google AI Studio con soporte streaming (SSE).
-// Utiliza la API Key provista en el archivo .env.
+// Utiliza la API Key guardada desde el chat (config.json) o el archivo .env.
+
+const config = require('../config');
+const setup = require('../setup');
 
 function getApiKey() {
+  const stored = setup.openKey(config.load().apiKeys?.gemini);
+  if (stored && stored !== 'tu_api_key_aqui') {
+    return stored;
+  }
   const key = process.env.GEMINI_API_KEY;
   if (!key || key.trim() === '' || key === 'tu_api_key_aqui') {
     return null;
@@ -51,8 +58,9 @@ async function checkStatus() {
   if (!apiKey) {
     return {
       ok: false,
+      code: 'nokey',
       error: 'no_key',
-      message: 'Falta configurar GEMINI_API_KEY en el archivo .env',
+      message: 'Falta configurar la API key de Gemini',
       model: getModel(),
     };
   }

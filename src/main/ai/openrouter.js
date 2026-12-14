@@ -4,6 +4,9 @@
 // Soporta rotación automática entre múltiples API keys, fallback entre modelos gratuitos,
 // streaming SSE, Tool Calling estilo OpenAI y visión multimodal.
 
+const config = require('../config');
+const setup = require('../setup');
+
 const BASE_URL = 'https://openrouter.ai/api/v1';
 const DEFAULT_MODEL = 'openrouter/free';
 const FALLBACK_FREE_MODELS = [
@@ -26,7 +29,9 @@ function isValidKey(val) {
 }
 
 function getApiKeys() {
+  const stored = setup.openKey(config.load().apiKeys?.openrouter);
   const raw = [
+    stored,
     process.env.OPENROUTER_API_KEY,
     process.env.OPENROUTER_API_KEY_FALLBACK,
     ...String(process.env.OPENROUTER_API_KEYS || '').split(','),
@@ -82,8 +87,9 @@ async function checkStatus() {
   if (!keys.length) {
     return {
       ok: false,
+      code: 'nokey',
       error: 'no_key',
-      message: 'Falta configurar OPENROUTER_API_KEY en el archivo .env',
+      message: 'Falta configurar la API key de OpenRouter',
       model,
     };
   }

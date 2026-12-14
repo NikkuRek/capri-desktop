@@ -32,12 +32,21 @@ const apps = require('./apps');
 const files = require('./files');
 const system = require('./system');
 const tasks = require('./tasks');
-const { createBridge } = require('./bridge');
+const setup = require('./setup');
+const demoSteps = require('../../scripts/demo-sequence');
+const { createBridge, DEFAULT_PORT } = require('./bridge');
 
 const ROOT = path.resolve(__dirname, '..', '..');
+const PORT = Number(process.env.CAPRI_BRIDGE_PORT) || DEFAULT_PORT;
+const OLLAMA_SITE = 'https://ollama.com/download';
 loadEnv(ROOT);
 const DEV = process.argv.includes('--dev');
 const SOUND_EXT = /\.(mp3|wav|ogg|m4a)$/i;
+const WATCH_ASSISTANTS = {
+  antigravity: 'Antigravity IDE',
+  claude: 'Claude Code',
+  codex: 'Codex',
+};
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'capri', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
@@ -49,6 +58,10 @@ let trayMenu = null;
 let windowWatch = null;
 let lastWindows = null;
 let bridgeServer = null;
+let demoTimer = null;
+let demoWin = null;
+let ollamaModels = null;
+let ollamaCloud = { free: [], account: null };
 
 const userSoundsDir = () => path.join(app.getPath('userData'), 'sounds');
 const memoryFile = () => path.join(app.getPath('userData'), 'memory.json');
@@ -457,14 +470,106 @@ function resolveLang() {
 }
 
 function rendererConfig() {
-  const cfg = config.load();
+  const { apiKeys, ...cfg } = config.load();
   const layout = resolveLayout(cfg);
-  return { ...cfg, layout, compact: layout === 'compact', lang: resolveLang(cfg.lang), langSetting: cfg.lang };
+  return {
+    ...cfg,
+    keys: Object.keys(apiKeys || {}),
+    provider: ai.resolveProvider(cfg),
+    assistant: cfg.assistant || 'antigravity',
+    layout,
+    compact: layout === 'compact',
+    lang: resolveLang(cfg.lang),
+    langSetting: cfg.lang,
+    floorGap: overlayArea().gap,
+  };
+}
+
+function playDemo() {
+  clearTimeout(demoTimer);
+  const steps = demoSteps(resolveLang(config.load().lang));
+  let i = 0;
+  const next = () => {
+    if (i >= steps.length) return;
+    const [delay, evt] = steps[i++];
+    demoTimer = setTimeout(() => {
+      overlay?.webContents.send('claude:event', evt);
+      next();
+    }, delay);
+  };
+  next();
+}
+
+const DEMO_TERMINAL = `<body style="margin:0;background:#14101c;color:#8f8aa3;font:13px/1.7 Consolas,monospace;padding:14px 18px">
+<div style="color:#36ff7a">~/night-city-api $ npm test -- gigs</div>
+<div>&nbsp;&nbsp;GET /gigs</div><div style="color:#36ff7a">&nbsp;&nbsp;&nbsp;&nbsp;✓ returns 20 items per page</div>
+<div style="color:#36ff7a">&nbsp;&nbsp;&nbsp;&nbsp;✓ paginates with a cursor</div><div style="color:#36ff7a">&nbsp;&nbsp;&nbsp;&nbsp;✓ rejects a bad cursor</div>
+<div>&nbsp;&nbsp;6 passing (212ms)</div><div style="color:#36ff7a">~/night-city-api $ _</div></body>`;
+
+function demoWindow(open) {
+  demoWin?.destroy();
+  demoWin = null;
+  if (!open || !overlay || overlay.isDestroyed()) return false;
+  const b = overlay.getBounds();
+  demoWin = new BrowserWindow({
+    x: Math.round(b.x + b.width * 0.5 - 310),
+    y: Math.round(b.y + b.height * 0.42),
+    width: 620,
+    height: 300,
+    show: false,
+    alwaysOnTop: true,
+    title: 'night-city-api — npm test',
+    backgroundColor: '#14101c',
+    autoHideMenuBar: true,
+  });
+  demoWin.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(DEMO_TERMINAL)}`);
+  demoWin.once('ready-to-show', () => demoWin?.showInactive());
+  demoWin.on('closed', () => { demoWin = null; });
+  return true;
+}
+
+async function refreshOllamaModels() {
+  try {
+    ollamaModels = await ai.ollama.models();
+    const account = await ai.ollama.account().catch(() => null);
+    const free = account?.name ? await ai.ollama.freeModels().catch(() => []) : [];
+    ollamaCloud = { free, account };
+  } catch {
+    ollamaModels = null;
+    ollamaCloud = { free: [], account: null };
+  }
+  rebuildTray();
+  return ollamaModels;
+}
+
+function forgetChats() {
+  saveMemory({ history: [] });
+  overlay?.webContents.send('chat:forget');
+  sendCommand('forget');
+}
+
+async function pickProvider(provider) {
+  updateConfig({ aiProvider: provider });
+  if (provider === 'ollama') {
+    await refreshOllamaModels();
+    return;
+  }
+  const hasKey = provider === 'gemini'
+    ? Boolean(ai.gemini.getApiKey())
+    : provider === 'openrouter'
+      ? Boolean(ai.openrouter.getApiKey())
+      : true;
+  if (!hasKey) {
+    sendCommand('setupKey');
+  }
 }
 
 function updateConfig(patch) {
   config.save(patch);
   fitOverlay();
+  if ('rest' in patch) {
+    windowWatch?.refresh();
+  }
   const cfg = rendererConfig();
   overlay?.webContents.send('capri:config', cfg);
 
@@ -479,6 +584,14 @@ function updateConfig(patch) {
         onEvent: (event) => {
           overlay?.webContents.send('ide:event', event);
         },
+        onCommand: (cmd) => {
+          const name = cmd.name || cmd.command;
+          if (name === 'visible' || name === 'toggle-visible') toggleVisible();
+          else if (name === 'compact' || name === 'toggle-compact') toggleCompact();
+          else if (name === 'full-experience') setLayout('full-experience');
+          else if (name === 'layout' && cmd.layout) setLayout(cmd.layout);
+          else if (name) sendCommand(name, cmd.payload || cmd);
+        },
       });
     }
   }
@@ -490,12 +603,28 @@ function updateConfig(patch) {
 function rebuildTray() {
   if (!tray) return;
   const cfg = config.load();
-  const t = TRAY[resolveLang(cfg.lang)] || TRAY.es;
+  const lang = resolveLang(cfg.lang);
+  const t = TRAY[lang] || TRAY.es;
 
   const screenList = displays();
   const current = targetDisplay().id;
-
   const isFull = cfg.mode !== 'only-view';
+  const activeProvider = ai.resolveProvider(cfg);
+
+  // Vínculo contigo (bond.js): 1000 xp = 100 %
+  const xp = cfg.bond?.xp || 0;
+  const stage = [0, 100, 300, 550, 850].filter((at) => xp >= at).length - 1;
+
+  // Recordatorios guardados (reminders.js), los más próximos primero
+  const reminders = [...(cfg.reminders || [])].sort((a, b) => a.at - b.at);
+  const when = (at) => {
+    const d = new Date(at);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    return new Intl.DateTimeFormat(lang, sameDay
+      ? { hour: '2-digit', minute: '2-digit' }
+      : { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
+  };
+  const cancelReminder = (id) => updateConfig({ reminders: (config.load().reminders || []).filter((r) => r.id !== id) });
 
   let niriOutputs = {};
   if (process.platform === 'linux') {
@@ -506,14 +635,155 @@ function rebuildTray() {
     } catch { }
   }
 
-  const preferencesSubmenu = [
+  const activeOllamaModel = cfg.ollamaModel || process.env.OLLAMA_MODEL || ollamaModels?.[0] || 'llama3.2:1b';
+  const aiModelSubmenu = [
+    { label: t.aiSetup, click: () => sendCommand('setupChat') },
+    { type: 'separator' },
     {
-      label: t.size || 'Tamaño',
+      label: t.providerGemini,
+      type: 'radio',
+      checked: activeProvider === 'gemini',
+      click: () => pickProvider('gemini'),
+    },
+    {
+      label: t.providerOpenRouter,
+      type: 'radio',
+      checked: activeProvider === 'openrouter',
+      click: () => pickProvider('openrouter'),
+    },
+    {
+      label: t.providerOllama,
+      type: 'radio',
+      checked: activeProvider === 'ollama',
+      click: () => pickProvider('ollama'),
+    },
+    ...(activeProvider === 'ollama' ? [
+      { type: 'separator' },
+      ...(ollamaModels?.length
+        ? ollamaModels.map((name) => ({
+          label: ollamaCloud.free.includes(name) ? `${name} · ${t.cloudFree}` : name,
+          type: 'radio',
+          checked: name === activeOllamaModel,
+          click: () => updateConfig({ ollamaModel: name }),
+        }))
+        : [{ label: t.noOllama, enabled: false }]),
+      ...(ollamaModels ? ollamaCloud.free.filter((n) => !ollamaModels.includes(n)).map((name) => ({
+        label: `${name} · ${t.cloudFree}`,
+        type: 'radio',
+        checked: false,
+        click: () => setup.pullModel(name).then(() => {
+          updateConfig({ ollamaModel: name });
+          refreshOllamaModels();
+        }).catch(() => rebuildTray()),
+      })) : []),
+      ...(ollamaCloud.account?.signin ? [{ label: t.cloudSignin, click: () => shell.openExternal(ollamaCloud.account.signin) }] : []),
+    ] : []),
+    { type: 'separator' },
+    { label: t.forget, click: forgetChats },
+    { label: t.apiKey, click: () => sendCommand('setupKey') },
+  ];
+
+  const actionsSubmenu = [
+    { label: t.teleport, accelerator: 'Ctrl+Alt+T', click: () => sendCommand('teleport') },
+    { label: t.satellite, accelerator: 'Ctrl+Alt+S', click: () => sendCommand('satellite') },
+    { label: t.demo, click: playDemo },
+    ...(cfg.claude !== false ? [{ label: t.report, click: () => sendCommand('report') }] : []),
+    { label: t.sleep, click: () => sendCommand('sleep') },
+    { type: 'separator' },
+    { label: t.help, click: () => sendCommand('welcome') },
+  ];
+
+  const behaviorSubmenu = [
+    {
+      label: t.wander,
+      type: 'checkbox',
+      checked: Boolean(cfg.wander),
+      click: (item) => updateConfig({ wander: item.checked }),
+    },
+    {
+      label: t.possess,
+      type: 'checkbox',
+      checked: Boolean(cfg.possess),
+      click: (item) => updateConfig({ possess: item.checked }),
+    },
+    {
+      label: t.jealous,
+      type: 'checkbox',
+      checked: cfg.jealous !== false,
+      click: (item) => updateConfig({ jealous: item.checked }),
+    },
+    {
+      label: t.closePages,
+      type: 'checkbox',
+      checked: cfg.closePages !== false,
+      enabled: cfg.jealous !== false,
+      click: (item) => updateConfig({ closePages: item.checked }),
+    },
+    {
+      label: t.pcReact,
+      type: 'checkbox',
+      checked: cfg.pcReact !== false,
+      click: (item) => updateConfig({ pcReact: item.checked }),
+    },
+    {
+      label: t.breaks,
+      type: 'checkbox',
+      checked: cfg.breaks !== false,
+      click: (item) => updateConfig({ breaks: item.checked }),
+    },
+    {
+      label: t.lookAuto,
+      type: 'checkbox',
+      checked: Boolean(cfg.watchScreen),
+      click: (item) => {
+        sendCommand('watchScreen', { on: item.checked });
+        rebuildTray();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: t.rest,
       submenu: [
-        [t.small || 'Pequeña (45%)', 0.45],
-        [t.medium || 'Normal (60%)', 0.6],
-        [t.large || 'Grande (80%)', 0.8],
-        [t.huge || 'Gigante (100%)', 1.0],
+        ['corner', t.restCorner],
+        ['taskbar', t.restTaskbar],
+      ].map(([rest, label]) => ({
+        label,
+        type: 'radio',
+        checked: (cfg.rest || 'corner') === rest,
+        click: () => updateConfig({ rest }),
+      })),
+    },
+    {
+      label: t.watch,
+      submenu: [
+        ...Object.entries(WATCH_ASSISTANTS).map(([id, name]) => ({
+          label: name,
+          type: 'radio',
+          checked: cfg.claude !== false && (cfg.assistant || 'antigravity') === id,
+          click: () => {
+            const other = (cfg.assistant || 'antigravity') !== id;
+            updateConfig({ claude: true, assistant: id });
+            if (other) sendCommand('assistantChanged');
+          },
+        })),
+        {
+          label: t.watchNone,
+          type: 'radio',
+          checked: cfg.claude === false,
+          click: () => updateConfig({ claude: false }),
+        },
+      ],
+    },
+  ];
+
+  const appearanceSubmenu = [
+    {
+      label: t.size,
+      submenu: [
+        [t.small, 0.45],
+        [t.medium, 0.6],
+        [t.large, 0.8],
+        [t.huge, 1.0],
       ].map(([label, scale]) => ({
         label,
         type: 'radio',
@@ -522,97 +792,34 @@ function rebuildTray() {
       })),
     },
     {
-      label: t.theme || 'Estilo de ventanas',
+      label: t.theme,
       submenu: [
-        { label: 'Night City', type: 'radio', checked: (cfg.theme || 'nightcity') === 'nightcity', click: () => updateConfig({ theme: 'nightcity' }) },
-        { label: t.themeClassic || 'Clásico (Classique)', type: 'radio', checked: cfg.theme === 'classic', click: () => updateConfig({ theme: 'classic' }) },
-      ],
+        ['nightcity', 'Night City'],
+        ['classic', t.themeClassic],
+      ].map(([theme, label]) => ({
+        label,
+        type: 'radio',
+        checked: (cfg.theme || 'nightcity') === theme,
+        click: () => updateConfig({ theme }),
+      })),
     },
     {
-      label: t.provider || 'Proveedor de IA',
-      submenu: [
-        {
-          label: t.providerGemini || 'Google Gemini 4 Hydrogen',
-          type: 'radio',
-          checked: (cfg.aiProvider || 'gemini') === 'gemini',
-          click: () => updateConfig({ aiProvider: 'gemini' }),
-        },
-        {
-          label: t.providerOpenRouter || 'OpenRouter (Gratis / Multi-modelo)',
-          type: 'radio',
-          checked: cfg.aiProvider === 'openrouter',
-          click: () => updateConfig({ aiProvider: 'openrouter' }),
-        },
-        {
-          label: t.providerOllama || 'Llama 3 (Ollama local)',
-          type: 'radio',
-          checked: cfg.aiProvider === 'ollama',
-          click: () => updateConfig({ aiProvider: 'ollama' }),
-        },
-      ],
-    },
-    {
-      label: 'Modo de Capri',
+      label: t.layout,
       submenu: [
         {
-          label: t.modeFull || 'Completo (IA + IDE + Shell)',
-          type: 'radio',
-          checked: isFull,
-          click: () => updateConfig({ mode: 'full' }),
-        },
-        {
-          label: t.modeOnlyView || 'Solo Visual (Only-View)',
-          type: 'radio',
-          checked: !isFull,
-          click: () => updateConfig({ mode: 'only-view' }),
-        },
-      ],
-    },
-    ...(screenList.length > 1 ? [{
-      label: t.screen || 'Mover a pantalla',
-      submenu: screenList.map((d, i) => {
-        const match = Object.entries(niriOutputs).find(([_, out]) =>
-          Math.abs(out.logical.x - d.bounds.x) < 5 && Math.abs(out.logical.y - d.bounds.y) < 5
-        );
-        const outName = match ? ` (${match[0]})` : '';
-        return {
-          label: `${i + 1} — ${d.size.width}×${d.size.height}${outName}`,
-          type: 'radio',
-          checked: d.id === current,
-          click: () => moveOverlay(d.id),
-        };
-      }),
-    }] : []),
-    { type: 'separator' },
-    {
-      label: t.mute || 'Silenciar sonidos',
-      type: 'checkbox',
-      checked: Boolean(cfg.muted),
-      click: (item) => updateConfig({ muted: item.checked }),
-    },
-    {
-      label: t.wander || 'Deambular libremente',
-      type: 'checkbox',
-      checked: Boolean(cfg.wander),
-      click: (item) => updateConfig({ wander: item.checked }),
-    },
-    {
-      label: t.layout || 'Disposición de pantalla',
-      submenu: [
-        {
-          label: t.layoutCompact || 'Modo recortado (Widget)',
+          label: t.layoutCompact,
           type: 'radio',
           checked: resolveLayout(cfg) === 'compact',
           click: () => setLayout('compact'),
         },
         {
-          label: t.layoutOverlay || 'Pantalla completa (Overlay transparente)',
+          label: t.layoutOverlay,
           type: 'radio',
           checked: resolveLayout(cfg) === 'overlay',
           click: () => setLayout('overlay'),
         },
         {
-          label: t.layoutFullExperience || 'Full Experience (Pantalla dedicada)',
+          label: t.layoutFullExperience,
           type: 'radio',
           checked: resolveLayout(cfg) === 'full-experience',
           click: () => setLayout('full-experience'),
@@ -620,56 +827,141 @@ function rebuildTray() {
       ],
     },
     {
-      label: t.startup || 'Iniciar al encender el sistema',
+      label: t.screen,
+      enabled: screenList.length > 1,
+      submenu: [
+        ...screenList.map((d, i) => {
+          const match = Object.entries(niriOutputs).find(([_, out]) =>
+            Math.abs(out.logical.x - d.bounds.x) < 5 && Math.abs(out.logical.y - d.bounds.y) < 5
+          );
+          const outName = match ? ` (${match[0]})` : '';
+          return {
+            label: `${i + 1} — ${d.size.width}×${d.size.height}${outName}`,
+            type: 'radio',
+            checked: d.id === current,
+            click: () => moveOverlay(d.id),
+          };
+        }),
+        { type: 'separator' },
+        {
+          label: t.follow,
+          type: 'checkbox',
+          checked: cfg.follow !== false,
+          click: (item) => updateConfig({ follow: item.checked }),
+        },
+      ],
+    },
+    {
+      label: t.motion,
+      submenu: [
+        ['auto', t.motionAuto],
+        ['full', t.motionFull],
+        ['reduced', t.motionReduced],
+      ].map(([motion, label]) => ({
+        label,
+        type: 'radio',
+        checked: (cfg.motion || 'auto') === motion,
+        click: () => updateConfig({ motion, motionAsked: true }),
+      })),
+    },
+    {
+      label: t.display,
+      submenu: [
+        ['auto', t.displayAuto],
+        ['gl', t.displayGl],
+        ['software', t.displaySoftware],
+      ].map(([render, label]) => ({
+        label,
+        type: 'radio',
+        checked: (cfg.render || 'auto') === render,
+        click: () => {
+          if ((cfg.render || 'auto') === render) return;
+          config.save({ render });
+          app.relaunch();
+          app.exit(0);
+        },
+      })),
+    },
+  ];
+
+  const systemSubmenu = [
+    {
+      label: t.mode,
+      submenu: [
+        {
+          label: t.modeFull,
+          type: 'radio',
+          checked: isFull,
+          click: () => updateConfig({ mode: 'full' }),
+        },
+        {
+          label: t.modeOnlyView,
+          type: 'radio',
+          checked: !isFull,
+          click: () => updateConfig({ mode: 'only-view' }),
+        },
+      ],
+    },
+    {
+      label: t.startup,
       type: 'checkbox',
       checked: app.getLoginItemSettings(loginItemOptions()).openAtLogin,
       click: (item) => app.setLoginItemSettings({ ...loginItemOptions(), openAtLogin: item.checked }),
     },
-    {
-      label: 'Recordar pausas de salud',
-      type: 'checkbox',
-      checked: cfg.breaks !== false,
-      click: (item) => updateConfig({ breaks: item.checked }),
-    },
-    { type: 'separator' },
-    {
-      label: t.soundsDir || 'Abrir carpeta de sonidos propios',
-      click: () => {
-        fs.mkdirSync(userSoundsDir(), { recursive: true });
-        shell.openPath(userSoundsDir());
-      },
-    },
-    {
-      label: 'Olvidar memoria de chat',
-      click: () => {
-        saveMemory({ history: [] });
-        overlay?.webContents.send('chat:forget');
-      },
-    },
   ];
 
   const menuItems = [
-    { label: t.chat || 'Hablar con Capri', click: () => sendCommand('chat') },
-    { label: t.voiceRec || 'Reconocimiento por voz', accelerator: 'Ctrl+Alt+M', click: () => sendCommand('voice') },
-    { label: t.scanScreen || 'Analizar pantalla', click: () => sendCommand('look') },
+    { label: isFull ? t.online(PORT) : t.onlineOnlyView, enabled: false },
+    { label: t.sync(Math.min(100, Math.floor(xp / 10)), t.stages[stage]), enabled: false },
+    { type: 'separator' },
+    { label: t.talk, click: () => sendCommand('chat') },
+    { label: t.voiceRec, accelerator: 'Ctrl+Alt+M', click: () => sendCommand('voice') },
+    { label: t.lookNow, click: () => sendCommand('look') },
     {
-      label: t.commands || 'Comandos rápidos',
+      label: t.reminders,
+      submenu: reminders.length
+        ? reminders.map((r) => ({
+          label: `${when(r.at)} · ${(r.text || '…').slice(0, 50)}`,
+          submenu: [{ label: t.cancelReminder, click: () => cancelReminder(r.id) }],
+        }))
+        : [{ label: t.noReminders, enabled: false }],
+    },
+    {
+      label: t.commands,
       submenu: commands.listCommands().map((cmd) => ({
         label: cmd.label,
         click: () => commands.runCommand(cmd.id),
       })),
     },
+    { label: t.actions, submenu: actionsSubmenu },
+    { label: t.custom, click: () => sendCommand('customize') },
+    { label: cfg.visible ? t.hide : t.show, accelerator: 'Ctrl+Alt+C', click: () => toggleVisible() },
     { type: 'separator' },
-    { label: t.teleport || 'Teletransportar', accelerator: 'Ctrl+Alt+T', click: () => sendCommand('teleport') },
-    { label: t.sleep || 'Dormir / Despertar', click: () => sendCommand('sleep') },
-    { label: cfg.visible ? (t.hide || 'Guardar en biochip') : (t.show || 'Sacar del biochip'), accelerator: 'Ctrl+Alt+C', click: () => toggleVisible() },
-    { type: 'separator' },
+    { label: t.chatModel, submenu: aiModelSubmenu },
+    { label: t.behavior, submenu: behaviorSubmenu },
+    { label: t.appearance, submenu: appearanceSubmenu },
     {
-      label: t.settings || 'Preferencias',
-      submenu: preferencesSubmenu,
+      label: t.sound,
+      submenu: [
+        {
+          label: t.mute,
+          type: 'checkbox',
+          checked: Boolean(cfg.muted),
+          click: (item) => updateConfig({ muted: item.checked }),
+        },
+        { type: 'separator' },
+        {
+          label: t.soundsDir,
+          click: () => {
+            fs.mkdirSync(userSoundsDir(), { recursive: true });
+            shell.openPath(userSoundsDir());
+          },
+        },
+      ],
     },
+    { label: t.systemMenu, submenu: systemSubmenu },
     { type: 'separator' },
-    { label: t.quit || 'Salir', click: () => app.quit() },
+    { label: t.quit, click: () => app.quit() },
   ];
 
   const menu = Menu.buildFromTemplate(menuItems);
@@ -748,6 +1040,7 @@ function registerIpc() {
   ipcMain.handle('guide:tray', () => ({ icon: null, corner: null }));
   ipcMain.handle('guide:claudeFolder', () => ({ found: false, dir: '' }));
   ipcMain.handle('config:set', (_e, patch) => updateConfig(patch));
+  ipcMain.handle('demo:window', (_e, open) => demoWindow(open));
   ipcMain.handle('window:toggle-compact', () => toggleCompact());
   ipcMain.handle('window:set-layout', (_e, layout) => setLayout(layout));
   ipcMain.handle('window:toggle-visible', () => toggleVisible());
@@ -805,6 +1098,76 @@ function registerIpc() {
   });
   ipcMain.handle('chat:memory', () => readMemory().history || []);
   ipcMain.on('chat:remember', (_e, history) => Array.isArray(history) && saveMemory({ history }));
+  ipcMain.on('chat:ollama', () => shell.openExternal(OLLAMA_SITE));
+
+  // Configuración guiada desde el panel/chat (setup.js): Ollama, modelos y claves API
+  const setupProgress = (payload) => overlay?.webContents.send('setup:progress', payload);
+  let pulling = null;
+  ipcMain.handle('setup:info', async () => {
+    const models = await ai.ollama.models().catch(() => null);
+    if (models) await refreshOllamaModels();
+    return {
+      models: setup.MODELS,
+      cloud: ollamaCloud.free || [],
+      ram: os.totalmem(),
+      keyed: Object.keys(setup.KEY_PAGES),
+    };
+  });
+  ipcMain.handle('setup:ollama', () => setup.ollamaState());
+  ipcMain.handle('setup:install', () => setup.installOllama((line) => setupProgress({ kind: 'install', line })));
+  ipcMain.handle('setup:start', async () => {
+    const res = await setup.startOllama();
+    if (res.ok) await refreshOllamaModels();
+    return res;
+  });
+  ipcMain.handle('setup:pull', async (_e, name) => {
+    const allowed = setup.MODELS.some((m) => m.name === name) || (ollamaCloud.free || []).includes(name);
+    if (!allowed) return { ok: false, error: 'Modelo no reconocido' };
+    pulling?.abort();
+    const abort = new AbortController();
+    pulling = abort;
+    try {
+      await setup.pullModel(name, (p) => setupProgress({ kind: 'pull', ...p }), abort.signal);
+      updateConfig({ aiProvider: 'ollama', ollamaModel: name });
+      await refreshOllamaModels();
+      return { ok: true, model: name };
+    } catch (err) {
+      return { ok: false, error: abort.signal.aborted ? 'stopped' : err.message };
+    } finally {
+      if (pulling === abort) pulling = null;
+    }
+  });
+  ipcMain.on('setup:cancel', () => pulling?.abort());
+  ipcMain.handle('setup:use', async (_e, { provider, key, url }) => {
+    if (!['gemini', 'openrouter', 'ollama'].includes(provider)) {
+      return { ok: false, error: `Proveedor no soportado: ${provider}` };
+    }
+    const before = config.load();
+    const patch = { aiProvider: provider };
+    if (key) {
+      patch.apiKeys = { ...(before.apiKeys || {}), [provider]: setup.sealKey(String(key).trim()) };
+    }
+    if (url) {
+      patch.customUrl = String(url).trim();
+    }
+    updateConfig(patch);
+    const check = await ai.status(config.load());
+    if (check.ok) {
+      if (provider === 'ollama') await refreshOllamaModels();
+      return { ok: true, model: check.model };
+    }
+    // Revertir si la clave o el proveedor no funcionó
+    updateConfig({
+      aiProvider: before.aiProvider,
+      apiKeys: before.apiKeys,
+      customUrl: before.customUrl,
+    });
+    return { ok: false, error: check.message || check.error || 'No se pudo verificar la conexión' };
+  });
+  ipcMain.on('setup:keyPage', (_e, provider) => {
+    if (setup.KEY_PAGES[provider]) shell.openExternal(setup.KEY_PAGES[provider]);
+  });
+  ipcMain.handle('setup:launch', (_e, integration) => setup.launchThroughOllama(integration));
   ipcMain.handle('audio:transcribe', async (_e, payload) => {
     try {
       const text = await ai.transcribeAudio(payload || {});
@@ -996,6 +1359,7 @@ function main() {
 
     if (config.load().mode !== 'only-view') {
       ai.warmOllama();
+      refreshOllamaModels();
     }
 
     globalShortcut.register('Control+Alt+C', () => toggleVisible());
